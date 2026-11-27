@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 240" fill="none">
+  <rect width="320" height="240" fill="#F4F3EF"/>
+  <rect x="96" y="60" width="128" height="120" rx="12" fill="#18181B" stroke="#0F766E" stroke-width="2"/>
+  <rect x="138" y="84" width="44" height="14" rx="7" fill="#14B8A6"/>
+  <rect x="138" y="110" width="44" height="14" rx="7" fill="#14B8A6"/>
+  <text x="160" y="162" text-anchor="middle" fill="#E4E4E7" font-size="15" font-family="monospace">100W PD</text>
+</svg>
