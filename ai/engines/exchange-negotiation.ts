@@ -28,12 +28,20 @@ export async function runExchangeRecommendationEngine(params: {
   const aiConfig = resolveAICapability("structured_output");
   const systemPrompt = buildExchangeNegotiationSystemPrompt();
 
+  const fallbackReason =
+    aiConfig.route.mode === "deterministic_fallback"
+      ? aiConfig.route.reason
+      : "Live AI ranking disabled in deterministic stabilization mode.";
+
   const session = await startAISession({
     merchantId: params.merchantId,
     returnRequestId: params.returnRequestId,
     engineName: "exchange_negotiation",
-    provider: aiConfig.route.selectedProvider,
-    modelId: aiConfig.route.selectedModelId,
+    executionMode: "deterministic",
+    executedProvider: "deterministic",
+    executedModelId: "deterministic-v1",
+    configuredRoute: aiConfig.route,
+    fallbackReason,
     inputSummaryJson: {
       returnedVariantId: params.source.returnedVariantId,
       reason: params.source.reason,
@@ -76,7 +84,7 @@ export async function runExchangeRecommendationEngine(params: {
     await completeAISession({
       session,
       status: "completed",
-      decisionSummary: `${guidanceSummary} (mode=${aiConfig.route.mode})`,
+      decisionSummary: guidanceSummary,
     });
 
     return {

@@ -62,6 +62,21 @@ export const financialEvents = pgTable(
     uniqueIndex("financial_events_idempotency_uidx")
       .on(t.merchantId, t.idempotencyKey)
       .where(sql`${t.idempotencyKey} is not null`),
+    uniqueIndex("financial_events_return_refund_uidx")
+      .on(t.returnRequestId)
+      .where(
+        sql`${t.returnRequestId} is not null and ${t.eventType} = 'refund_issued_simulated'`
+      ),
+    uniqueIndex("financial_events_return_exchange_uidx")
+      .on(t.returnRequestId)
+      .where(
+        sql`${t.returnRequestId} is not null and ${t.eventType} = 'exchange_created_simulated'`
+      ),
+    uniqueIndex("financial_events_return_avoided_uidx")
+      .on(t.returnRequestId)
+      .where(
+        sql`${t.returnRequestId} is not null and ${t.eventType} = 'avoided_return_cost_estimated'`
+      ),
   ]
 ).enableRLS();
 

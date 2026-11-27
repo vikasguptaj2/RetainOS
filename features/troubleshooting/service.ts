@@ -1,8 +1,9 @@
 import "server-only";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   auditLogs,
+  exchangeOrders,
   financialEvents,
   products,
   productVariants,
@@ -24,7 +25,8 @@ import {
 } from "@/features/returns/state-machine";
 
 /**
- * Generates up to 3 manual-grounded troubleshooting steps from PostgreSQL FTS.
+ * Generates up to 3 manual-grounded troubleshooting steps from tenant/product
+ * scoped PostgreSQL FTS while preventing duplicate attempt creation under races.
  */
 export async function generateTroubleshootingAttempt(params: {
   returnRequestId: string;
@@ -48,51 +50,77 @@ export async function generateTroubleshootingAttempt(params: {
 
   const steps: TroubleshootingStep[] = output.steps;
   const primaryDocId: string | null = output.primaryDocumentId;
-  const matches = output.groundedChunkIds;
 
-  const [createdAttempt] = await db
-    .insert(troubleshootingAttempts)
-    .values({
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select id from public.resolution_sessions where id = ${params.sessionId} for update`
+    );
+
+    const [existingAttempt] = await tx
+      .select()
+      .from(troubleshootingAttempts)
+      .where(
+        and(
+          eq(troubleshootingAttempts.sessionId, params.sessionId),
+          eq(troubleshootingAttempts.attemptNumber, params.attemptNumber)
+        )
+      )
+      .limit(1);
+
+    if (existingAttempt) {
+      return {
+        attemptId: existingAttempt.id,
+        steps: existingAttempt.suggestedStepsJson,
+        knowledgeDocumentId: existingAttempt.knowledgeDocumentId,
+      };
+    }
+
+    const [createdAttempt] = await tx
+      .insert(troubleshootingAttempts)
+      .values({
+        merchantId: params.merchantId,
+        returnRequestId: params.returnRequestId,
+        sessionId: params.sessionId,
+        attemptNumber: params.attemptNumber,
+        knowledgeDocumentId: primaryDocId,
+        suggestedStepsJson: steps,
+        wasResolved: false,
+        skipped: false,
+      })
+      .returning();
+
+    await tx
+      .update(resolutionSessions)
+      .set({
+        troubleshootingAttemptCount: params.attemptNumber,
+        currentStep: "troubleshooting",
+        updatedAt: new Date(),
+      })
+      .where(eq(resolutionSessions.id, params.sessionId));
+
+    const sourceLabel = output.primaryDocumentTitle
+      ? ` from "${output.primaryDocumentTitle}"`
+      : "";
+    await tx.insert(resolutionMessages).values({
       merchantId: params.merchantId,
-      returnRequestId: params.returnRequestId,
       sessionId: params.sessionId,
-      attemptNumber: params.attemptNumber,
-      knowledgeDocumentId: primaryDocId,
-      suggestedStepsJson: steps,
-      wasResolved: false,
-      skipped: false,
-    })
-    .returning();
+      senderType: "system",
+      content: `Prepared ${steps.length} guided troubleshooting check(s)${sourceLabel} (Attempt ${params.attemptNumber}/3).`,
+      structuredPayloadJson: {
+        attemptNumber: params.attemptNumber,
+        retrievalMode: output.retrievalMode,
+        primaryDocumentId: primaryDocId,
+        primaryDocumentTitle: output.primaryDocumentTitle,
+        steps,
+      },
+    });
 
-  await db
-    .update(resolutionSessions)
-    .set({
-      troubleshootingAttemptCount: params.attemptNumber,
-      currentStep: "troubleshooting",
-      updatedAt: new Date(),
-    })
-    .where(eq(resolutionSessions.id, params.sessionId));
-
-  await db.insert(resolutionMessages).values({
-    merchantId: params.merchantId,
-    sessionId: params.sessionId,
-    senderType: "system",
-    content:
-      matches.length > 0
-        ? `Retrieved ${steps.length} manual-grounded troubleshooting check(s) (Attempt ${params.attemptNumber}/3).`
-        : `Generated standard hardware checklist (Attempt ${params.attemptNumber}/3).`,
-    structuredPayloadJson: {
-      attemptNumber: params.attemptNumber,
-      retrievalMode: matches.length > 0 ? "fts_keyword" : "fallback",
+    return {
+      attemptId: createdAttempt.id,
       steps,
-    },
+      knowledgeDocumentId: primaryDocId,
+    };
   });
-
-  return {
-    attemptId: createdAttempt.id,
-    steps,
-    knowledgeDocumentId: primaryDocId,
-  };
 }
 
 export async function handleCustomerTroubleshootingFeedback(params: {
@@ -107,53 +135,92 @@ export async function handleCustomerTroubleshootingFeedback(params: {
 }> {
   const customerIds = params.viewer.customerAccounts.map((c) => c.customerId);
 
-  const [ret] = await db
-    .select()
-    .from(returnRequests)
-    .where(eq(returnRequests.id, params.returnRequestId))
-    .limit(1);
+  const stepPrep = await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select id from public.return_requests where id = ${params.returnRequestId} for update`
+    );
 
-  if (!ret || !customerIds.includes(ret.customerId)) {
-    throw new AppError("NOT_FOUND", "Return request not found.");
-  }
-
-  const [session] = await db
-    .select()
-    .from(resolutionSessions)
-    .where(eq(resolutionSessions.returnRequestId, ret.id))
-    .limit(1);
-
-  if (!session) {
-    throw new AppError("NOT_FOUND", "Resolution session not found.");
-  }
-
-  const attempts = await db
-    .select()
-    .from(troubleshootingAttempts)
-    .where(eq(troubleshootingAttempts.sessionId, session.id))
-    .orderBy(asc(troubleshootingAttempts.attemptNumber));
-
-  const latestAttempt = attempts[attempts.length - 1];
-
-  if (params.action === "confirm_resolved") {
-    assertValidReturnTransition(ret.status as ReturnStatus, "RESOLVED");
-
-    const [policy] = await db
+    const [ret] = await tx
       .select()
-      .from(returnPolicies)
+      .from(returnRequests)
+      .where(eq(returnRequests.id, params.returnRequestId))
+      .limit(1);
+
+    if (!ret || !customerIds.includes(ret.customerId)) {
+      throw new AppError("NOT_FOUND", "Return request not found.");
+    }
+
+    if (ret.status !== "TROUBLESHOOTING") {
+      throw new AppError(
+        "STATE_TRANSITION_INVALID",
+        `Troubleshooting actions are unavailable while return is in ${ret.status} status.`
+      );
+    }
+
+    const [existingExchange] = await tx
+      .select({ id: exchangeOrders.id })
+      .from(exchangeOrders)
+      .where(eq(exchangeOrders.returnRequestId, ret.id))
+      .limit(1);
+
+    const [existingRefund] = await tx
+      .select({ id: financialEvents.id })
+      .from(financialEvents)
       .where(
         and(
-          eq(returnPolicies.merchantId, ret.merchantId),
-          eq(returnPolicies.isDefault, true)
+          eq(financialEvents.returnRequestId, ret.id),
+          eq(financialEvents.eventType, "refund_issued_simulated")
         )
       )
       .limit(1);
 
-    const estimatedSavedCents =
-      (policy?.estimatedReturnShippingCents ?? 900) +
-      (policy?.estimatedHandlingCostCents ?? 600);
+    if (existingExchange || existingRefund) {
+      throw new AppError(
+        "CONFLICT",
+        "This return already has a finalized exchange or refund."
+      );
+    }
 
-    await db.transaction(async (tx) => {
+    const [session] = await tx
+      .select()
+      .from(resolutionSessions)
+      .where(eq(resolutionSessions.returnRequestId, ret.id))
+      .limit(1);
+
+    if (!session) {
+      throw new AppError("NOT_FOUND", "Resolution session not found.");
+    }
+
+    await tx.execute(
+      sql`select id from public.resolution_sessions where id = ${session.id} for update`
+    );
+
+    const attempts = await tx
+      .select()
+      .from(troubleshootingAttempts)
+      .where(eq(troubleshootingAttempts.sessionId, session.id))
+      .orderBy(asc(troubleshootingAttempts.attemptNumber));
+
+    const latestAttempt = attempts[attempts.length - 1];
+
+    if (params.action === "confirm_resolved") {
+      assertValidReturnTransition(ret.status as ReturnStatus, "RESOLVED");
+
+      const [policy] = await tx
+        .select()
+        .from(returnPolicies)
+        .where(
+          and(
+            eq(returnPolicies.merchantId, ret.merchantId),
+            eq(returnPolicies.isDefault, true)
+          )
+        )
+        .limit(1);
+
+      const estimatedSavedCents =
+        (policy?.estimatedReturnShippingCents ?? 900) +
+        (policy?.estimatedHandlingCostCents ?? 600);
+
       if (latestAttempt) {
         await tx
           .update(troubleshootingAttempts)
@@ -241,76 +308,84 @@ export async function handleCustomerTroubleshootingFeedback(params: {
         entityType: "return_request",
         entityId: ret.id,
       });
-    });
-
-    return {
-      status: "COMPLETED",
-      attemptCount: session.troubleshootingAttemptCount,
-      shouldGenerateExchanges: false,
-    };
-  }
-
-  if (params.action === "request_steps") {
-    if (session.troubleshootingAttemptCount >= 3) {
-      // Cap reached: transition cleanly to exchange/refund choice
-      assertValidReturnTransition(ret.status as ReturnStatus, "EXCHANGE_OFFERED");
-      await db
-        .update(returnRequests)
-        .set({ status: "EXCHANGE_OFFERED", updatedAt: new Date() })
-        .where(eq(returnRequests.id, ret.id));
 
       return {
-        status: "EXCHANGE_OFFERED",
-        attemptCount: session.troubleshootingAttemptCount,
-        shouldGenerateExchanges: true,
+        done: true as const,
+        result: {
+          status: "COMPLETED" as ReturnStatus,
+          attemptCount: session.troubleshootingAttemptCount,
+          shouldGenerateExchanges: false,
+        },
       };
     }
 
-    const [retItem] = await db
-      .select({
-        productId: products.id,
-        productName: products.name,
-      })
-      .from(returnItems)
-      .innerJoin(
-        productVariants,
-        eq(returnItems.variantId, productVariants.id)
-      )
-      .innerJoin(products, eq(productVariants.productId, products.id))
-      .where(eq(returnItems.returnRequestId, ret.id))
-      .limit(1);
+    if (params.action === "request_steps") {
+      if (session.troubleshootingAttemptCount >= 3) {
+        assertValidReturnTransition(ret.status as ReturnStatus, "EXCHANGE_OFFERED");
+        await tx
+          .update(returnRequests)
+          .set({ status: "EXCHANGE_OFFERED", updatedAt: new Date() })
+          .where(eq(returnRequests.id, ret.id));
 
-    if (params.customerFeedback) {
-      await db.insert(resolutionMessages).values({
+        await tx.insert(returnStatusHistory).values({
+          merchantId: ret.merchantId,
+          returnRequestId: ret.id,
+          fromStatus: ret.status,
+          toStatus: "EXCHANGE_OFFERED",
+          actorProfileId: params.viewer.userId,
+          actorRole: "system",
+          reason:
+            "Maximum troubleshooting attempts (3/3) reached; offering exchange or refund choices.",
+        });
+
+        return {
+          done: true as const,
+          result: {
+            status: "EXCHANGE_OFFERED" as ReturnStatus,
+            attemptCount: session.troubleshootingAttemptCount,
+            shouldGenerateExchanges: true,
+          },
+        };
+      }
+
+      const [retItem] = await tx
+        .select({
+          productId: products.id,
+          productName: products.name,
+        })
+        .from(returnItems)
+        .innerJoin(
+          productVariants,
+          eq(returnItems.variantId, productVariants.id)
+        )
+        .innerJoin(products, eq(productVariants.productId, products.id))
+        .where(eq(returnItems.returnRequestId, ret.id))
+        .limit(1);
+
+      if (params.customerFeedback) {
+        await tx.insert(resolutionMessages).values({
+          merchantId: ret.merchantId,
+          sessionId: session.id,
+          senderType: "customer",
+          senderProfileId: params.viewer.userId,
+          content: params.customerFeedback,
+        });
+      }
+
+      return {
+        done: false as const,
+        nextAttemptNumber: session.troubleshootingAttemptCount + 1,
         merchantId: ret.merchantId,
         sessionId: session.id,
-        senderType: "customer",
-        senderProfileId: params.viewer.userId,
-        content: params.customerFeedback,
-      });
+        productId: retItem?.productId ?? null,
+        queryText: `${retItem?.productName ?? ""} ${ret.primaryReason} ${ret.customerNote ?? ""} ${params.customerFeedback ?? ""}`,
+        currentStatus: ret.status as ReturnStatus,
+      };
     }
 
-    const nextNumber = session.troubleshootingAttemptCount + 1;
-    await generateTroubleshootingAttempt({
-      returnRequestId: ret.id,
-      merchantId: ret.merchantId,
-      sessionId: session.id,
-      queryText: `${retItem?.productName ?? ""} ${ret.primaryReason} ${ret.customerNote ?? ""} ${params.customerFeedback ?? ""}`,
-      productId: retItem?.productId ?? null,
-      attemptNumber: nextNumber,
-    });
+    // skip or mark_unresolved -> preserve customer right to exchange or legitimate refund
+    assertValidReturnTransition(ret.status as ReturnStatus, "EXCHANGE_OFFERED");
 
-    return {
-      status: ret.status as ReturnStatus,
-      attemptCount: nextNumber,
-      shouldGenerateExchanges: false,
-    };
-  }
-
-  // Skip or mark_unresolved -> move forward to Exchange Offers / Customer Decision
-  assertValidReturnTransition(ret.status as ReturnStatus, "EXCHANGE_OFFERED");
-
-  await db.transaction(async (tx) => {
     if (latestAttempt) {
       await tx
         .update(troubleshootingAttempts)
@@ -365,11 +440,33 @@ export async function handleCustomerTroubleshootingFeedback(params: {
           ? "Skipped troubleshooting to review exchange or refund options."
           : params.customerFeedback || "Those steps did not resolve the issue.",
     });
+
+    return {
+      done: true as const,
+      result: {
+        status: "EXCHANGE_OFFERED" as ReturnStatus,
+        attemptCount: session.troubleshootingAttemptCount,
+        shouldGenerateExchanges: true,
+      },
+    };
+  });
+
+  if (stepPrep.done) {
+    return stepPrep.result;
+  }
+
+  await generateTroubleshootingAttempt({
+    returnRequestId: params.returnRequestId,
+    merchantId: stepPrep.merchantId,
+    sessionId: stepPrep.sessionId,
+    queryText: stepPrep.queryText,
+    productId: stepPrep.productId,
+    attemptNumber: stepPrep.nextAttemptNumber,
   });
 
   return {
-    status: "EXCHANGE_OFFERED",
-    attemptCount: session.troubleshootingAttemptCount,
-    shouldGenerateExchanges: true,
+    status: stepPrep.currentStatus,
+    attemptCount: stepPrep.nextAttemptNumber,
+    shouldGenerateExchanges: false,
   };
 }

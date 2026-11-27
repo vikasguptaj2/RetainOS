@@ -1,6 +1,6 @@
 import "server-only";
 import crypto from "node:crypto";
-import { and, asc, desc, eq, inArray, notInArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   auditLogs,
@@ -52,6 +52,11 @@ export async function initiateReturnRequest(
   }
 
   const createdInfo = await db.transaction(async (tx) => {
+    // Serialize concurrent return submissions on the same order
+    await tx.execute(
+      sql`select id from public.orders where id = ${orderId} for update`
+    );
+
     const [order] = await tx
       .select()
       .from(orders)
@@ -64,17 +69,28 @@ export async function initiateReturnRequest(
 
     if (idempotencyKey) {
       const [existing] = await tx
-        .select({ id: returnRequests.id })
+        .select({
+          id: returnRequests.id,
+          orderId: returnRequests.orderId,
+          customerId: returnRequests.customerId,
+        })
         .from(returnRequests)
         .where(
           and(
             eq(returnRequests.merchantId, order.merchantId),
+            eq(returnRequests.customerId, order.customerId),
             eq(returnRequests.idempotencyKey, idempotencyKey)
           )
         )
         .limit(1);
 
       if (existing) {
+        if (existing.orderId !== order.id) {
+          throw new AppError(
+            "CONFLICT",
+            "Idempotency key is already bound to a different order."
+          );
+        }
         return {
           returnRequestId: existing.id,
           alreadyExisted: true,

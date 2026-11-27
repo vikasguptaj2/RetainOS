@@ -18,11 +18,19 @@ export async function runRootCauseIntelligenceEngine(params: {
   const aiConfig = resolveAICapability("text");
   const systemPrompt = buildRootCauseSynthesisSystemPrompt();
 
+  const fallbackReason =
+    aiConfig.route.mode === "deterministic_fallback"
+      ? aiConfig.route.reason
+      : "Live AI explanation synthesis disabled in deterministic stabilization mode.";
+
   const session = await startAISession({
     merchantId: params.merchantId,
     engineName: "root_cause",
-    provider: aiConfig.route.selectedProvider,
-    modelId: aiConfig.route.selectedModelId,
+    executionMode: "deterministic",
+    executedProvider: "deterministic",
+    executedModelId: "deterministic-v1",
+    configuredRoute: aiConfig.route,
+    fallbackReason,
     inputSummaryJson: {
       promptLength: systemPrompt.length,
     },
@@ -51,7 +59,7 @@ export async function runRootCauseIntelligenceEngine(params: {
     await completeAISession({
       session,
       status: "completed",
-      decisionSummary: `Synthesized ${findings.length} SKU root-cause findings (${updatedCount} refreshed, mode=${aiConfig.route.mode}).`,
+      decisionSummary: `Synthesized ${findings.length} SKU root-cause findings (${updatedCount} refreshed) deterministically.`,
     });
 
     return {

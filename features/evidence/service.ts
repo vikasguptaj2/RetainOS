@@ -1,12 +1,14 @@
 import "server-only";
 import crypto from "node:crypto";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   auditLogs,
   evidenceAssessments,
   merchantMembers,
   merchantSettings,
+  products,
+  productVariants,
   resolutionMessages,
   resolutionSessions,
   returnEvidence,
@@ -55,21 +57,40 @@ export async function uploadReturnEvidenceFile(params: {
   if (
     ret.status === "COMPLETED" ||
     ret.status === "CANCELLED" ||
-    ret.status === "REJECTED"
+    ret.status === "REJECTED" ||
+    ret.status === "EXCHANGE_ACCEPTED" ||
+    ret.status === "RESOLVED"
   ) {
     throw new AppError(
       "STATE_TRANSITION_INVALID",
-      "Cannot upload evidence to a closed return request."
+      "Cannot upload evidence to a closed or resolved return request."
     );
   }
 
-  const [settings] = await db
-    .select({ maxMb: merchantSettings.maxEvidenceUploadMb })
-    .from(merchantSettings)
-    .where(eq(merchantSettings.merchantId, ret.merchantId))
-    .limit(1);
+  const [policySettings, itemRows] = await Promise.all([
+    db
+      .select({
+        maxMb: merchantSettings.maxEvidenceUploadMb,
+        highValueCents: merchantSettings.autoEscalateHighValueCents,
+      })
+      .from(merchantSettings)
+      .where(eq(merchantSettings.merchantId, ret.merchantId))
+      .limit(1),
+    db
+      .select({
+        productName: products.name,
+        variantTitle: productVariants.title,
+        sku: productVariants.sku,
+        unitPriceCents: returnItems.unitPriceCents,
+        quantity: returnItems.quantity,
+      })
+      .from(returnItems)
+      .innerJoin(productVariants, eq(returnItems.variantId, productVariants.id))
+      .innerJoin(products, eq(productVariants.productId, products.id))
+      .where(eq(returnItems.returnRequestId, ret.id)),
+  ]);
 
-  const maxBytes = (settings?.maxMb ?? 10) * 1024 * 1024;
+  const maxBytes = (policySettings[0]?.maxMb ?? 10) * 1024 * 1024;
   const validatedMeta = validateEvidenceUploadMetadata({
     mimeType: params.mimeType,
     fileSizeBytes: params.bytes.byteLength,
@@ -83,6 +104,16 @@ export async function uploadReturnEvidenceFile(params: {
       "File signature does not match declared JPEG, PNG, or WebP image format."
     );
   }
+
+  const returnValueCents = itemRows.reduce(
+    (sum, i) => sum + i.unitPriceCents * i.quantity,
+    0
+  );
+  const productLabel =
+    itemRows.length > 0
+      ? itemRows.map((i) => `${i.productName} (${i.variantTitle})`).join(", ")
+      : "Returned item";
+  const skuList = itemRows.map((i) => i.sku);
 
   const evidenceId = crypto.randomUUID();
   const storagePath = buildEvidenceStoragePath({
@@ -114,155 +145,168 @@ export async function uploadReturnEvidenceFile(params: {
     );
   }
 
-  const [inserted] = await db
-    .insert(returnEvidence)
-    .values({
-      id: evidenceId,
-      merchantId: ret.merchantId,
-      returnRequestId: ret.id,
-      uploadedByProfileId: params.viewer.userId,
-      storageBucket: env.SUPABASE_EVIDENCE_BUCKET,
-      storagePath,
-      fileName: params.fileName.slice(0, 120),
-      mimeType: validatedMeta.mimeType,
-      fileSizeBytes: params.bytes.byteLength,
-      sha256Checksum,
-      status: "uploaded",
-      caption: params.caption?.trim() || null,
-    })
-    .returning();
+  // Compensating cleanup guarantees no orphaned blob remains if assessment or DB transaction fails
+  try {
+    const cleanFileName = params.fileName.slice(0, 120);
+    const cleanCaption = params.caption?.trim() || null;
 
-  // Deterministic assessment record (clearly labeled non-AI)
-  const items = await db
-    .select({
-      unitPriceCents: returnItems.unitPriceCents,
-      quantity: returnItems.quantity,
-    })
-    .from(returnItems)
-    .where(eq(returnItems.returnRequestId, ret.id));
-
-  const returnValueCents = items.reduce(
-    (sum, i) => sum + i.unitPriceCents * i.quantity,
-    0
-  );
-
-  const [policySettings] = await db
-    .select({ highValueCents: merchantSettings.autoEscalateHighValueCents })
-    .from(merchantSettings)
-    .where(eq(merchantSettings.merchantId, ret.merchantId))
-    .limit(1);
-
-  const highValue =
-    returnValueCents >= (policySettings?.highValueCents ?? 25000);
-  const needsReview =
-    ret.primaryReason === "damaged" ||
-    ret.primaryReason === "wrong_item" ||
-    highValue;
-
-  const targetStatus: ReturnStatus = needsReview
-    ? "MANUAL_REVIEW"
-    : "EVIDENCE_ASSESSMENT";
-
-  const { sessionId: aiSessionId } = await runEvidenceAssessmentEngine({
-    merchantId: ret.merchantId,
-    returnRequestId: ret.id,
-    productName: ret.returnNumber,
-    reportedReason: ret.primaryReason,
-    customerNote: ret.customerNote ?? ret.primaryReason,
-    evidenceFiles: [
-      {
-        id: inserted.id,
-        fileName: inserted.fileName,
-        mimeType: inserted.mimeType,
-        fileSizeBytes: inserted.fileSizeBytes,
-        caption: inserted.caption,
-      },
-    ],
-  });
-
-  await db.transaction(async (tx) => {
-    await tx.insert(evidenceAssessments).values({
-      merchantId: ret.merchantId,
-      returnRequestId: ret.id,
-      returnEvidenceId: inserted.id,
-      aiSessionId,
-      source: "deterministic",
-      reportedIssue: ret.customerNote ?? ret.primaryReason,
-      observableEvidence: `Verified ${validatedMeta.mimeType} upload (${Math.round(
-        params.bytes.byteLength / 1024
-      )} KB, SHA-256 ${sha256Checksum.slice(0, 12)}...).`,
-      evidenceQuality:
-        params.bytes.byteLength >= 10_000 ? "adequate" : "insufficient",
-      productConsistency: "uncertain",
-      uncertaintyNotes:
-        "Visual AI assessment is disabled in non-AI mode; image queued for deterministic policy & merchant inspection.",
-      recommendedNextAction: needsReview
-        ? "Merchant review of photographic evidence; refund or replacement remains eligible."
-        : "Proceed with troubleshooting or compatible exchange evaluation.",
-      requiresManualReview: needsReview,
-    });
-
-    if (ret.status === "EVIDENCE_COLLECTION") {
-      assertValidReturnTransition(ret.status as ReturnStatus, targetStatus);
-
-      await tx
-        .update(returnRequests)
-        .set({
-          status: targetStatus,
-          requiresManualReview: needsReview,
-          manualReviewReason: needsReview
-            ? `Photographic evidence uploaded for ${ret.primaryReason} claim.`
-            : null,
-          updatedAt: new Date(),
-        })
-        .where(eq(returnRequests.id, ret.id));
-
-      await tx.insert(returnStatusHistory).values({
+    const { sessionId: aiSessionId, result: assessment } =
+      await runEvidenceAssessmentEngine({
         merchantId: ret.merchantId,
         returnRequestId: ret.id,
-        fromStatus: ret.status,
-        toStatus: targetStatus,
-        actorProfileId: params.viewer.userId,
-        actorRole: "system",
-        reason: needsReview
-          ? "Evidence recorded; routed to merchant manual review while preserving refund & exchange eligibility."
-          : "Evidence recorded; ready for next resolution step.",
+        productLabel,
+        skuList,
+        reportedReason: ret.primaryReason,
+        customerNote: ret.customerNote ?? ret.primaryReason,
+        returnValueCents,
+        highValueEscalationThresholdCents:
+          policySettings[0]?.highValueCents ?? 25000,
+        evidenceFiles: [
+          {
+            id: evidenceId,
+            fileName: cleanFileName,
+            mimeType: validatedMeta.mimeType,
+            fileSizeBytes: params.bytes.byteLength,
+            sha256Prefix: sha256Checksum.slice(0, 12),
+            caption: cleanCaption,
+          },
+        ],
       });
 
-      const [session] = await tx
-        .select({ id: resolutionSessions.id })
-        .from(resolutionSessions)
-        .where(eq(resolutionSessions.returnRequestId, ret.id))
+    const targetStatus: ReturnStatus = assessment.requiresManualReview
+      ? "MANUAL_REVIEW"
+      : "EVIDENCE_ASSESSMENT";
+
+    const inserted = await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select id from public.return_requests where id = ${ret.id} for update`
+      );
+
+      const [lockedRet] = await tx
+        .select({ status: returnRequests.status })
+        .from(returnRequests)
+        .where(eq(returnRequests.id, ret.id))
         .limit(1);
 
-      if (session) {
-        await tx.insert(resolutionMessages).values({
-          merchantId: ret.merchantId,
-          sessionId: session.id,
-          senderType: "system",
-          content: needsReview
-            ? "Evidence photo securely saved. Our team will verify it shortly — you can still review compatible exchanges or request a policy-eligible refund below."
-            : "Evidence photo securely saved. Continue with resolution options below.",
-        });
+      if (
+        !lockedRet ||
+        ["COMPLETED", "CANCELLED", "REJECTED", "EXCHANGE_ACCEPTED", "RESOLVED"].includes(
+          lockedRet.status
+        )
+      ) {
+        throw new AppError(
+          "STATE_TRANSITION_INVALID",
+          "Return closed before evidence could be recorded."
+        );
       }
-    }
 
-    await tx.insert(auditLogs).values({
-      merchantId: ret.merchantId,
-      actorProfileId: params.viewer.userId,
-      actorRole: "customer",
-      action: "evidence.uploaded",
-      entityType: "return_evidence",
-      entityId: inserted.id,
-      metadataJson: {
+      const [createdEvidence] = await tx
+        .insert(returnEvidence)
+        .values({
+          id: evidenceId,
+          merchantId: ret.merchantId,
+          returnRequestId: ret.id,
+          uploadedByProfileId: params.viewer.userId,
+          storageBucket: env.SUPABASE_EVIDENCE_BUCKET,
+          storagePath,
+          fileName: cleanFileName,
+          mimeType: validatedMeta.mimeType,
+          fileSizeBytes: params.bytes.byteLength,
+          sha256Checksum,
+          status: "uploaded",
+          caption: cleanCaption,
+        })
+        .returning();
+
+      await tx.insert(evidenceAssessments).values({
+        merchantId: ret.merchantId,
         returnRequestId: ret.id,
-        mimeType: validatedMeta.mimeType,
-        fileSizeBytes: params.bytes.byteLength,
-      },
-    });
-  });
+        returnEvidenceId: createdEvidence.id,
+        aiSessionId,
+        source: assessment.sourceMode === "ai_vision" ? "ai" : "deterministic",
+        reportedIssue: assessment.reportedIssue,
+        observableEvidence: assessment.observableEvidence,
+        evidenceQuality: assessment.evidenceQuality,
+        productConsistency: assessment.productConsistency,
+        uncertaintyNotes: assessment.uncertaintyNotes,
+        recommendedNextAction: assessment.recommendedNextAction,
+        requiresManualReview: assessment.requiresManualReview,
+      });
 
-  return inserted;
+      if (lockedRet.status === "EVIDENCE_COLLECTION") {
+        assertValidReturnTransition(
+          lockedRet.status as ReturnStatus,
+          targetStatus
+        );
+
+        await tx
+          .update(returnRequests)
+          .set({
+            status: targetStatus,
+            requiresManualReview: assessment.requiresManualReview,
+            manualReviewReason: assessment.requiresManualReview
+              ? `Photographic evidence uploaded for ${productLabel} (${ret.primaryReason}).`
+              : null,
+            updatedAt: new Date(),
+          })
+          .where(eq(returnRequests.id, ret.id));
+
+        await tx.insert(returnStatusHistory).values({
+          merchantId: ret.merchantId,
+          returnRequestId: ret.id,
+          fromStatus: lockedRet.status,
+          toStatus: targetStatus,
+          actorProfileId: params.viewer.userId,
+          actorRole: "system",
+          reason: assessment.requiresManualReview
+            ? "Evidence recorded; routed to merchant manual review while preserving refund & exchange eligibility."
+            : "Evidence recorded; ready for next resolution step.",
+        });
+
+        const [session] = await tx
+          .select({ id: resolutionSessions.id })
+          .from(resolutionSessions)
+          .where(eq(resolutionSessions.returnRequestId, ret.id))
+          .limit(1);
+
+        if (session) {
+          await tx.insert(resolutionMessages).values({
+            merchantId: ret.merchantId,
+            sessionId: session.id,
+            senderType: "system",
+            content: assessment.requiresManualReview
+              ? "Evidence photo securely saved. Our team will verify it shortly — you can still review compatible exchanges or request a policy-eligible refund below."
+              : "Evidence photo securely saved. Continue with resolution options below.",
+          });
+        }
+      }
+
+      await tx.insert(auditLogs).values({
+        merchantId: ret.merchantId,
+        actorProfileId: params.viewer.userId,
+        actorRole: "customer",
+        action: "evidence.uploaded",
+        entityType: "return_evidence",
+        entityId: createdEvidence.id,
+        metadataJson: {
+          returnRequestId: ret.id,
+          productLabel,
+          mimeType: validatedMeta.mimeType,
+          fileSizeBytes: params.bytes.byteLength,
+        },
+      });
+
+      return createdEvidence;
+    });
+
+    return inserted;
+  } catch (err) {
+    await admin.storage
+      .from(env.SUPABASE_EVIDENCE_BUCKET)
+      .remove([storagePath])
+      .catch(() => {});
+    throw err;
+  }
 }
 
 export async function getAuthorizedEvidenceSignedUrl(params: {
@@ -326,6 +370,64 @@ export async function getAuthorizedEvidenceSignedUrl(params: {
   };
 }
 
+/**
+ * Server-only helper preparing authorized raw evidence bytes from the private
+ * bucket for subsequent multimodal Vision AI inspection.
+ */
+export async function getAuthorizedEvidenceBytes(params: {
+  merchantId: string;
+  returnRequestId: string;
+  evidenceId: string;
+}): Promise<{
+  bytes: Uint8Array;
+  mimeType: string;
+  fileName: string;
+  sha256Checksum: string | null;
+}> {
+  const [ev] = await db
+    .select({
+      storageBucket: returnEvidence.storageBucket,
+      storagePath: returnEvidence.storagePath,
+      mimeType: returnEvidence.mimeType,
+      fileName: returnEvidence.fileName,
+      sha256Checksum: returnEvidence.sha256Checksum,
+    })
+    .from(returnEvidence)
+    .where(
+      and(
+        eq(returnEvidence.id, params.evidenceId),
+        eq(returnEvidence.merchantId, params.merchantId),
+        eq(returnEvidence.returnRequestId, params.returnRequestId),
+        isNull(returnEvidence.deletedAt)
+      )
+    )
+    .limit(1);
+
+  if (!ev) {
+    throw new AppError("NOT_FOUND", "Scoped evidence record not found.");
+  }
+
+  const admin = createSupabaseAdminClient();
+  const { data, error } = await admin.storage
+    .from(ev.storageBucket)
+    .download(ev.storagePath);
+
+  if (error || !data) {
+    throw new AppError(
+      "INTERNAL_ERROR",
+      "Failed to retrieve private evidence object for server inspection."
+    );
+  }
+
+  const arrayBuffer = await data.arrayBuffer();
+  return {
+    bytes: new Uint8Array(arrayBuffer),
+    mimeType: ev.mimeType,
+    fileName: ev.fileName,
+    sha256Checksum: ev.sha256Checksum,
+  };
+}
+
 export async function removeReturnEvidenceFile(params: {
   viewer: AuthenticatedViewer;
   evidenceId: string;
@@ -369,15 +471,29 @@ export async function removeReturnEvidenceFile(params: {
     throw new AppError("FORBIDDEN", "Not permitted to delete this evidence.");
   }
 
-  if (ev.returnStatus === "COMPLETED" || ev.returnStatus === "CANCELLED") {
+  if (
+    ev.returnStatus === "COMPLETED" ||
+    ev.returnStatus === "CANCELLED" ||
+    ev.returnStatus === "EXCHANGE_ACCEPTED" ||
+    ev.returnStatus === "RESOLVED"
+  ) {
     throw new AppError(
       "STATE_TRANSITION_INVALID",
-      "Evidence cannot be deleted on closed returns."
+      "Evidence cannot be deleted on closed or resolved returns."
     );
   }
 
   const admin = createSupabaseAdminClient();
-  await admin.storage.from(ev.storageBucket).remove([ev.storagePath]);
+  const { error: removeError } = await admin.storage
+    .from(ev.storageBucket)
+    .remove([ev.storagePath]);
+
+  if (removeError) {
+    throw new AppError(
+      "INTERNAL_ERROR",
+      `Failed to remove storage object: ${removeError.message}`
+    );
+  }
 
   await db
     .update(returnEvidence)
@@ -396,15 +512,7 @@ export async function removeReturnEvidenceFile(params: {
 
 export async function listEvidenceForReturn(returnRequestId: string) {
   return db
-    .select({
-      id: returnEvidence.id,
-      fileName: returnEvidence.fileName,
-      mimeType: returnEvidence.mimeType,
-      fileSizeBytes: returnEvidence.fileSizeBytes,
-      status: returnEvidence.status,
-      caption: returnEvidence.caption,
-      createdAt: returnEvidence.createdAt,
-    })
+    .select()
     .from(returnEvidence)
     .where(
       and(

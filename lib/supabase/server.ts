@@ -1,13 +1,17 @@
 import "server-only";
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
+import { connection } from "next/server";
 import { getServerEnv } from "@/lib/env/server";
 
 /**
  * Creates a request-scoped Supabase SSR client using Next.js cookies.
- * Always instantiate per request inside Server Components, Route Handlers, or Server Actions.
+ * Awaits `connection()` first so Cache Components / Partial Prefetching does
+ * not execute Supabase session loading (and internal `Date.now()` checks)
+ * during runtime App Shell prerendering.
  */
 export async function createSupabaseServerClient() {
+  await connection();
   const cookieStore = await cookies();
   const env = getServerEnv();
 

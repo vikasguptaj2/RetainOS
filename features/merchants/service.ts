@@ -229,85 +229,122 @@ export async function applyMerchantReturnDecision(params: {
 
   const { returnRequestId, decision, note } = parsed.data;
 
-  const [ret] = await db
-    .select()
-    .from(returnRequests)
-    .where(
-      and(
-        eq(returnRequests.id, returnRequestId),
-        eq(returnRequests.merchantId, params.merchantId)
+  const unlockExchangeSessionId = await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select id from public.return_requests where id = ${returnRequestId} for update`
+    );
+
+    const [ret] = await tx
+      .select()
+      .from(returnRequests)
+      .where(
+        and(
+          eq(returnRequests.id, returnRequestId),
+          eq(returnRequests.merchantId, params.merchantId)
+        )
       )
-    )
-    .limit(1);
+      .limit(1);
 
-  if (!ret) {
-    throw new AppError("NOT_FOUND", "Return request not found for this merchant.");
-  }
-
-  const [session] = await db
-    .select({ id: resolutionSessions.id })
-    .from(resolutionSessions)
-    .where(eq(resolutionSessions.returnRequestId, ret.id))
-    .limit(1);
-
-  if (decision === "approve_exchange") {
-    assertValidReturnTransition(ret.status as ReturnStatus, "EXCHANGE_OFFERED");
-    await db
-      .update(returnRequests)
-      .set({
-        status: "EXCHANGE_OFFERED",
-        requiresManualReview: false,
-        updatedAt: new Date(),
-      })
-      .where(eq(returnRequests.id, ret.id));
-
-    await db.insert(returnStatusHistory).values({
-      merchantId: ret.merchantId,
-      returnRequestId: ret.id,
-      fromStatus: ret.status as ReturnStatus,
-      toStatus: "EXCHANGE_OFFERED",
-      actorProfileId: params.actorProfileId,
-      actorRole: "merchant",
-      reason: note,
-    });
-
-    if (session) {
-      await generateExchangeOffersForReturn({
-        returnRequestId: ret.id,
-        merchantId: ret.merchantId,
-        sessionId: session.id,
-      });
+    if (!ret) {
+      throw new AppError("NOT_FOUND", "Return request not found for this merchant.");
     }
-    return;
-  }
 
-  const items = await db
-    .select()
-    .from(returnItems)
-    .where(eq(returnItems.returnRequestId, ret.id));
+    const [session] = await tx
+      .select({ id: resolutionSessions.id })
+      .from(resolutionSessions)
+      .where(eq(resolutionSessions.returnRequestId, ret.id))
+      .limit(1);
 
-  const grossCents = items.reduce(
-    (sum, i) => sum + i.unitPriceCents * i.quantity,
-    0
-  );
+    const [existingExchange] = await tx
+      .select({ id: exchangeOrders.id })
+      .from(exchangeOrders)
+      .where(eq(exchangeOrders.returnRequestId, ret.id))
+      .limit(1);
 
-  const [policy] = await db
-    .select()
-    .from(returnPolicies)
-    .where(
-      and(
-        eq(returnPolicies.merchantId, ret.merchantId),
-        eq(returnPolicies.isDefault, true)
+    const [existingRefund] = await tx
+      .select({ id: financialEvents.id })
+      .from(financialEvents)
+      .where(
+        and(
+          eq(financialEvents.returnRequestId, ret.id),
+          eq(financialEvents.eventType, "refund_issued_simulated")
+        )
       )
-    )
-    .limit(1);
+      .limit(1);
 
-  await db.transaction(async (tx) => {
+    if (decision === "approve_exchange") {
+      if (existingExchange || existingRefund) {
+        throw new AppError(
+          "CONFLICT",
+          "Cannot unlock exchange offers after a final exchange or refund has been settled."
+        );
+      }
+      assertValidReturnTransition(ret.status as ReturnStatus, "EXCHANGE_OFFERED");
+
+      await tx
+        .update(returnRequests)
+        .set({
+          status: "EXCHANGE_OFFERED",
+          requiresManualReview: false,
+          updatedAt: new Date(),
+        })
+        .where(eq(returnRequests.id, ret.id));
+
+      await tx.insert(returnStatusHistory).values({
+        merchantId: ret.merchantId,
+        returnRequestId: ret.id,
+        fromStatus: ret.status as ReturnStatus,
+        toStatus: "EXCHANGE_OFFERED",
+        actorProfileId: params.actorProfileId,
+        actorRole: "merchant",
+        reason: note,
+      });
+
+      await tx.insert(auditLogs).values({
+        merchantId: ret.merchantId,
+        actorProfileId: params.actorProfileId,
+        actorRole: "merchant",
+        action: "merchant.return_decision.approve_exchange",
+        entityType: "return_request",
+        entityId: ret.id,
+        metadataJson: { note, targetStatus: "EXCHANGE_OFFERED" },
+      });
+
+      return session?.id ?? null;
+    }
+
+    const items = await tx
+      .select()
+      .from(returnItems)
+      .where(eq(returnItems.returnRequestId, ret.id));
+
+    const grossCents = items.reduce(
+      (sum, i) => sum + i.unitPriceCents * i.quantity,
+      0
+    );
+
+    const [policy] = await tx
+      .select()
+      .from(returnPolicies)
+      .where(
+        and(
+          eq(returnPolicies.merchantId, ret.merchantId),
+          eq(returnPolicies.isDefault, true)
+        )
+      )
+      .limit(1);
+
     const now = new Date();
     let targetStatus: ReturnStatus = "MANUAL_REVIEW";
     let outcome = ret.resolutionOutcome;
 
     if (decision === "approve_refund") {
+      if (existingExchange || existingRefund) {
+        throw new AppError(
+          "CONFLICT",
+          "Cannot approve refund because a replacement exchange or refund already exists."
+        );
+      }
       assertValidReturnTransition(ret.status as ReturnStatus, "COMPLETED");
       const waiveFee = ["damaged", "defective", "wrong_item"].includes(
         ret.primaryReason
@@ -365,6 +402,12 @@ export async function applyMerchantReturnDecision(params: {
         })
         .where(eq(returnRequests.id, ret.id));
     } else if (decision === "reject_policy") {
+      if (existingExchange || existingRefund) {
+        throw new AppError(
+          "CONFLICT",
+          "Cannot reject return after exchange or refund settlement."
+        );
+      }
       assertValidReturnTransition(ret.status as ReturnStatus, "REJECTED");
       targetStatus = "REJECTED";
       outcome = "rejected_policy";
@@ -431,7 +474,17 @@ export async function applyMerchantReturnDecision(params: {
       entityId: ret.id,
       metadataJson: { note, targetStatus },
     });
+
+    return null;
   });
+
+  if (decision === "approve_exchange" && unlockExchangeSessionId) {
+    await generateExchangeOffersForReturn({
+      returnRequestId,
+      merchantId: params.merchantId,
+      sessionId: unlockExchangeSessionId,
+    });
+  }
 }
 
 export async function listMerchantOrders(merchantId: string) {

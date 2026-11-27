@@ -8,6 +8,9 @@ const clientEnvSchema = z.object({
     .default("http://localhost:3000"),
   NEXT_PUBLIC_SUPABASE_URL: z.string().url(),
   NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: z.string().min(1),
+  NEXT_PUBLIC_ENABLE_DEMO_ACCOUNTS: z
+    .enum(["true", "false"])
+    .optional(),
 });
 
 export type ClientEnv = z.infer<typeof clientEnvSchema>;
@@ -27,6 +30,8 @@ export function getClientEnv(): ClientEnv {
     NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
     NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY:
       process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
+    NEXT_PUBLIC_ENABLE_DEMO_ACCOUNTS:
+      process.env.NEXT_PUBLIC_ENABLE_DEMO_ACCOUNTS,
   });
 
   if (!parsed.success) {

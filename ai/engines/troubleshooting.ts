@@ -20,12 +20,17 @@ export const troubleshootingEngineOutputSchema = z.object({
         title: z.string(),
         instruction: z.string(),
         expectedOutcome: z.string(),
+        sourceDocumentId: z.string().nullable().optional(),
+        sourceTitle: z.string().nullable().optional(),
+        retrievalMode: z.string().optional(),
       })
     )
     .min(1)
     .max(3),
   groundedChunkIds: z.array(z.string()),
   primaryDocumentId: z.string().nullable(),
+  primaryDocumentTitle: z.string().nullable(),
+  retrievalMode: z.enum(["fts_keyword", "product_fallback", "generic_fallback"]),
   sourceMode: z.enum(["deterministic", "ai_rag"]),
 });
 
@@ -47,12 +52,20 @@ export async function runTroubleshootingEngine(params: {
   const systemPrompt = buildTroubleshootingSystemPrompt();
   const safeQueryContext = wrapUntrustedContext("customer_symptom", params.queryText);
 
+  const fallbackReason =
+    aiConfig.route.mode === "deterministic_fallback"
+      ? aiConfig.route.reason
+      : "Live AI RAG generation disabled in deterministic stabilization mode.";
+
   const session = await startAISession({
     merchantId: params.merchantId,
     returnRequestId: params.returnRequestId,
     engineName: "troubleshooting",
-    provider: aiConfig.route.selectedProvider,
-    modelId: aiConfig.route.selectedModelId,
+    executionMode: "deterministic",
+    executedProvider: "deterministic",
+    executedModelId: "deterministic-v1",
+    configuredRoute: aiConfig.route,
+    fallbackReason,
     inputSummaryJson: {
       productId: params.productId,
       attemptNumber: params.attemptNumber,
@@ -77,9 +90,17 @@ export async function runTroubleshootingEngine(params: {
       inputJson: { productId: params.productId, queryText: params.queryText },
       outputSummaryJson: {
         matchCount: matches.length,
+        documentTitles: [...new Set(matches.map((m) => m.documentTitle))],
         modes: matches.map((m) => m.retrievalMode),
       },
     });
+
+    const retrievalMode: TroubleshootingEngineOutput["retrievalMode"] =
+      matches.length > 0
+        ? matches[0].retrievalMode === "fts_keyword"
+          ? "fts_keyword"
+          : "product_fallback"
+        : "generic_fallback";
 
     const steps =
       matches.length > 0
@@ -89,28 +110,37 @@ export async function runTroubleshootingEngine(params: {
             instruction: m.content,
             expectedOutcome:
               "Confirm whether the unit operates normally after completing this guided step.",
+            sourceDocumentId: m.documentId,
+            sourceTitle: m.documentTitle,
+            retrievalMode: m.retrievalMode,
           }))
         : [
             {
               stepNumber: 1,
-              title: "Baseline Power & Cable Inspection",
+              title: "Baseline Power & Connection Check",
               instruction:
-                "Power cycle the hardware, inspect ports or contacts for debris, and test with the original certified cable.",
-              expectedOutcome: "Verify connection stability and indicator LED response.",
+                "Power cycle the unit, inspect connectors for debris or protective film, and verify with a known-good cable or power adapter.",
+              expectedOutcome:
+                "Verify whether connection stability or normal operation is restored.",
+              sourceDocumentId: null,
+              sourceTitle: "Standard Hardware Checklist",
+              retrievalMode: "generic_fallback",
             },
           ];
 
-    const output: TroubleshootingEngineOutput = {
+    const output = troubleshootingEngineOutputSchema.parse({
       steps,
       groundedChunkIds: matches.map((m) => m.chunkId),
       primaryDocumentId: matches[0]?.documentId ?? null,
+      primaryDocumentTitle: matches[0]?.documentTitle ?? null,
+      retrievalMode,
       sourceMode: "deterministic",
-    };
+    });
 
     await completeAISession({
       session,
       status: "completed",
-      decisionSummary: `Produced ${steps.length} manual-grounded step(s) for attempt ${params.attemptNumber} (mode=${aiConfig.route.mode}).`,
+      decisionSummary: `Produced ${steps.length} ${retrievalMode} troubleshooting step(s) for attempt ${params.attemptNumber}.`,
     });
 
     return { sessionId: session.sessionId, output };

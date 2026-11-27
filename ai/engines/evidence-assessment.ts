@@ -14,15 +14,21 @@ import {
 export const evidenceAssessmentOutputSchema = z.object({
   reportedIssue: z.string(),
   observableEvidence: z.string(),
-  evidenceQuality: z.enum(["clear", "partial", "blurry", "missing"]),
-  productConsistency: z.enum(["consistent", "uncertain", "inconsistent"]),
-  uncertaintyNotes: z.string(),
-  recommendedNextAction: z.enum([
-    "approve_exchange_path",
-    "route_troubleshooting",
-    "escalate_manual_review",
-    "request_clearer_photo",
+  evidenceQuality: z.enum([
+    "unverified_pending_inspection",
+    "missing",
+    "ai_clear",
+    "ai_partial",
+    "ai_blurry",
   ]),
+  productConsistency: z.enum([
+    "unverified",
+    "consistent",
+    "uncertain",
+    "inconsistent",
+  ]),
+  uncertaintyNotes: z.string(),
+  recommendedNextAction: z.string(),
   requiresManualReview: z.boolean(),
   sourceMode: z.enum(["deterministic", "ai_vision"]),
 });
@@ -34,14 +40,18 @@ export type EvidenceAssessmentOutput = z.infer<
 export async function runEvidenceAssessmentEngine(params: {
   merchantId: string;
   returnRequestId: string;
-  productName: string;
+  productLabel: string;
+  skuList: string[];
   reportedReason: string;
   customerNote: string;
+  returnValueCents: number;
+  highValueEscalationThresholdCents: number;
   evidenceFiles: Array<{
     id: string;
     fileName: string;
     mimeType: string;
     fileSizeBytes: number;
+    sha256Prefix?: string;
     caption: string | null;
   }>;
 }): Promise<{
@@ -55,13 +65,24 @@ export async function runEvidenceAssessmentEngine(params: {
     params.customerNote
   );
 
+  // Stabilization phase executes deterministically until live AI SDK provider invocation is enabled
+  const fallbackReason =
+    aiConfig.route.mode === "deterministic_fallback"
+      ? aiConfig.route.reason
+      : "Live AI vision SDK invocation disabled in deterministic stabilization mode.";
+
   const session = await startAISession({
     merchantId: params.merchantId,
     returnRequestId: params.returnRequestId,
     engineName: "evidence_assessment",
-    provider: aiConfig.route.selectedProvider,
-    modelId: aiConfig.route.selectedModelId,
+    executionMode: "deterministic",
+    executedProvider: "deterministic",
+    executedModelId: "deterministic-v1",
+    configuredRoute: aiConfig.route,
+    fallbackReason,
     inputSummaryJson: {
+      productLabel: params.productLabel,
+      skuList: params.skuList,
       evidenceCount: params.evidenceFiles.length,
       reportedReason: params.reportedReason,
       promptLength: systemPrompt.length + promptContext.length,
@@ -70,59 +91,55 @@ export async function runEvidenceAssessmentEngine(params: {
 
   const startedAt = Date.now();
   try {
-    // Deterministic conservative evidence gate when AI vision keys are omitted or before provider invocation
     const hasFiles = params.evidenceFiles.length > 0;
-    const minBytes = hasFiles
-      ? Math.min(...params.evidenceFiles.map((f) => f.fileSizeBytes))
-      : 0;
+    const highValueClaim =
+      params.returnValueCents >= params.highValueEscalationThresholdCents;
+    const highRiskClaim =
+      ["damaged", "defective", "wrong_item"].includes(params.reportedReason) ||
+      highValueClaim;
 
-    let result: EvidenceAssessmentOutput;
+    let rawResult: EvidenceAssessmentOutput;
 
     if (!hasFiles) {
-      result = {
+      rawResult = {
         reportedIssue: params.customerNote || params.reportedReason,
-        observableEvidence:
-          "No image attachment has been uploaded for visual inspection.",
+        observableEvidence: `No evidence file attached for ${params.productLabel} (${params.skuList.join(", ") || "SKU"}).`,
         evidenceQuality: "missing",
-        productConsistency: "uncertain",
+        productConsistency: "unverified",
         uncertaintyNotes:
-          "Visual evidence is absent; deterministic fallback cannot verify physical state without merchant review or upload.",
-        recommendedNextAction: "request_clearer_photo",
-        requiresManualReview: true,
-        sourceMode: "deterministic",
-      };
-    } else if (minBytes < 8_000) {
-      result = {
-        reportedIssue: params.customerNote || params.reportedReason,
-        observableEvidence: `${params.evidenceFiles.length} file(s) attached (${minBytes} bytes). Low payload resolution detected.`,
-        evidenceQuality: "partial",
-        productConsistency: "uncertain",
-        uncertaintyNotes:
-          "Low byte size suggests compressed/low-detail photo; escalated safely rather than asserting defect presence.",
-        recommendedNextAction: "escalate_manual_review",
+          "No visual evidence uploaded; physical condition cannot be inspected.",
+        recommendedNextAction:
+          "Request photographic evidence or route to manual merchant review.",
         requiresManualReview: true,
         sourceMode: "deterministic",
       };
     } else {
-      const highRiskClaim = ["damaged", "defective", "wrong_item"].includes(
-        params.reportedReason
-      );
-      result = {
+      const fileSummaries = params.evidenceFiles
+        .map((f) => {
+          const kb = Math.max(1, Math.round(f.fileSizeBytes / 1024));
+          const hashNote = f.sha256Prefix ? `, SHA-256 ${f.sha256Prefix}...` : "";
+          const capNote = f.caption ? `, caption: "${f.caption}"` : "";
+          return `${f.fileName} (${f.mimeType}, ${kb} KB${hashNote}${capNote})`;
+        })
+        .join("; ");
+
+      // Never infer visual clarity or defect verification from file byte size alone
+      rawResult = {
         reportedIssue: params.customerNote || params.reportedReason,
-        observableEvidence: `${params.evidenceFiles.length} verified image file(s) uploaded for ${params.productName}.`,
-        evidenceQuality: "clear",
-        productConsistency: "uncertain",
+        observableEvidence: `Verified file signature upload(s) for ${params.productLabel} (${params.skuList.join(", ") || "SKU"}): ${fileSummaries}.`,
+        evidenceQuality: "unverified_pending_inspection",
+        productConsistency: "unverified",
         uncertaintyNotes:
-          aiConfig.route.mode === "deterministic_fallback"
-            ? "Deterministic triage verified valid image upload; vision model inspection disabled until AI credentials are set."
-            : "Prepared for multimodal vision verification.",
+          "Deterministic magic-byte and metadata check succeeded, but visual image inspection has not run. Human merchant review or vision AI is required to confirm physical condition.",
         recommendedNextAction: highRiskClaim
-          ? "escalate_manual_review"
-          : "approve_exchange_path",
+          ? "Merchant visual inspection of uploaded photo; refund and compatible exchange rights remain active."
+          : "Evidence archived; eligible to proceed with troubleshooting or exchange offers.",
         requiresManualReview: highRiskClaim,
         sourceMode: "deterministic",
       };
     }
+
+    const result = evidenceAssessmentOutputSchema.parse(rawResult);
 
     await recordAIToolEvent({
       session,
@@ -131,6 +148,7 @@ export async function runEvidenceAssessmentEngine(params: {
       durationMs: Date.now() - startedAt,
       inputJson: {
         returnRequestId: params.returnRequestId,
+        productLabel: params.productLabel,
         fileCount: params.evidenceFiles.length,
       },
       outputSummaryJson: result,
@@ -139,7 +157,7 @@ export async function runEvidenceAssessmentEngine(params: {
     await completeAISession({
       session,
       status: result.requiresManualReview ? "escalated" : "completed",
-      decisionSummary: `${result.recommendedNextAction} (manualReview=${String(result.requiresManualReview)}, mode=${aiConfig.route.mode})`,
+      decisionSummary: `Deterministic intake (${result.evidenceQuality}); manualReview=${String(result.requiresManualReview)}.`,
     });
 
     return { sessionId: session.sessionId, result };
@@ -147,7 +165,7 @@ export async function runEvidenceAssessmentEngine(params: {
     await completeAISession({
       session,
       status: "failed",
-      decisionSummary: "Evidence engine error; defaulted to manual review.",
+      decisionSummary: "Evidence assessment engine failed.",
       errorMessage: err instanceof Error ? err.message : "Unknown error",
     });
     throw err;

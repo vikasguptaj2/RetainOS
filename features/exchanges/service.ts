@@ -25,14 +25,13 @@ import {
   returnStatusHistory,
 } from "@/db/schema";
 import { runExchangeRecommendationEngine } from "@/ai/engines/exchange-negotiation";
-import { type ExchangePolicyBounds } from "@/features/exchanges/margin-calculator";
 import {
   assertValidReturnTransition,
   type ReturnReason,
   type ReturnStatus,
 } from "@/features/returns/state-machine";
 import type { AuthenticatedViewer } from "@/lib/auth/session";
-import { applyBasisPoints } from "@/lib/utils/money";
+import { applyBasisPoints, calculateMarginBps } from "@/lib/utils/money";
 import { AppError } from "@/lib/utils/errors";
 import {
   acceptExchangeOfferSchema,
@@ -57,6 +56,13 @@ export async function generateExchangeOffersForReturn(params: {
 
   if (!ret) {
     throw new AppError("NOT_FOUND", "Return request not found.");
+  }
+  if (
+    ["COMPLETED", "REJECTED", "CANCELLED", "RESOLVED", "EXCHANGE_ACCEPTED"].includes(
+      ret.status
+    )
+  ) {
+    return [];
   }
 
   const [retItem] = await db
@@ -264,6 +270,11 @@ export async function acceptExchangeOfferAtomic(
   const customerIds = viewer.customerAccounts.map((c) => c.customerId);
 
   return db.transaction(async (tx) => {
+    // Serialize exchange / refund / merchant mutations on the return row
+    await tx.execute(
+      sql`select id from public.return_requests where id = ${returnRequestId} for update`
+    );
+
     const [ret] = await tx
       .select()
       .from(returnRequests)
@@ -274,23 +285,30 @@ export async function acceptExchangeOfferAtomic(
       throw new AppError("NOT_FOUND", "Return request not found.");
     }
 
-    // Idempotent replay check
+    // Scoped idempotent replay check (merchant + customer + return)
     const [existingExchangeOrder] = await tx
       .select()
       .from(exchangeOrders)
       .where(
         and(
           eq(exchangeOrders.merchantId, ret.merchantId),
+          eq(exchangeOrders.customerId, ret.customerId),
           eq(exchangeOrders.idempotencyKey, idempotencyKey)
         )
       )
       .limit(1);
 
     if (existingExchangeOrder) {
+      if (existingExchangeOrder.returnRequestId !== ret.id) {
+        throw new AppError(
+          "CONFLICT",
+          "Idempotency key has already been used for another return exchange."
+        );
+      }
       return existingExchangeOrder;
     }
 
-    // Prevent duplicate exchange creation on the same return
+    // Prevent duplicate exchanges or refund/exchange coexistence
     const [alreadyExchanged] = await tx
       .select({ id: exchangeOrders.id })
       .from(exchangeOrders)
@@ -301,6 +319,24 @@ export async function acceptExchangeOfferAtomic(
       throw new AppError(
         "CONFLICT",
         "An exchange order has already been completed for this return."
+      );
+    }
+
+    const [existingRefund] = await tx
+      .select({ id: financialEvents.id })
+      .from(financialEvents)
+      .where(
+        and(
+          eq(financialEvents.returnRequestId, ret.id),
+          eq(financialEvents.eventType, "refund_issued_simulated")
+        )
+      )
+      .limit(1);
+
+    if (existingRefund || ret.resolutionOutcome?.startsWith("refund")) {
+      throw new AppError(
+        "CONFLICT",
+        "Cannot create an exchange after a refund has already been requested or issued."
       );
     }
 
@@ -352,6 +388,8 @@ export async function acceptExchangeOfferAtomic(
         productTitle: products.name,
         priceCents: productVariants.priceCents,
         costCents: productVariants.costCents,
+        variantIsActive: productVariants.isActive,
+        productIsActive: products.isActive,
         inventoryId: inventory.id,
       })
       .from(productVariants)
@@ -365,11 +403,53 @@ export async function acceptExchangeOfferAtomic(
       )
       .limit(1);
 
-    if (!retItem || !variantInfo) {
-      throw new AppError("NOT_FOUND", "Replacement product SKU is unavailable.");
+    if (!retItem || !variantInfo || !variantInfo.variantIsActive || !variantInfo.productIsActive) {
+      throw new AppError("NOT_FOUND", "Replacement product SKU is no longer active or available.");
     }
 
     const qty = retItem.quantity;
+
+    // Revalidate live pricing & policy minimum margin floor at acceptance time
+    const [policy] = await tx
+      .select()
+      .from(returnPolicies)
+      .where(
+        and(
+          eq(returnPolicies.merchantId, ret.merchantId),
+          eq(returnPolicies.isDefault, true)
+        )
+      )
+      .limit(1);
+
+    if (variantInfo.priceCents * qty !== offer.offeredVariantPriceCents) {
+      throw new AppError(
+        "CONFLICT",
+        "Replacement SKU pricing changed after this offer was generated. Refresh exchange offers to continue."
+      );
+    }
+
+    const currentFulfillmentCostCents =
+      (policy?.estimatedHandlingCostCents ?? 600) +
+      Math.round((policy?.estimatedReturnShippingCents ?? 900) / 2);
+    const currentEffectiveRevenueCents =
+      offer.offeredVariantPriceCents - offer.discountCents;
+    const currentTotalCostCents =
+      variantInfo.costCents * qty + currentFulfillmentCostCents;
+    const currentMarginBps = calculateMarginBps(
+      currentEffectiveRevenueCents,
+      currentTotalCostCents
+    );
+
+    if (currentMarginBps < (policy?.minExchangeMarginBps ?? 1500)) {
+      await tx
+        .update(exchangeOffers)
+        .set({ status: "expired" })
+        .where(eq(exchangeOffers.id, offer.id));
+      throw new AppError(
+        "CONFLICT",
+        "Merchant margin policy updated; this offer no longer meets margin requirements."
+      );
+    }
 
     // Step 4-5: Conditional stock decrement prevents overselling
     const invUpdated = await tx
@@ -470,17 +550,6 @@ export async function acceptExchangeOfferAtomic(
       note: `Reserved replacement stock for ${exchangeOrderNumber}`,
       actorProfileId: viewer.userId,
     });
-
-    const [policy] = await tx
-      .select()
-      .from(returnPolicies)
-      .where(
-        and(
-          eq(returnPolicies.merchantId, ret.merchantId),
-          eq(returnPolicies.isDefault, true)
-        )
-      )
-      .limit(1);
 
     const estimatedAvoidedCostCents =
       (policy?.estimatedReturnShippingCents ?? 900) +
@@ -664,6 +733,10 @@ export async function requestReturnRefundAtomic(
   const customerIds = viewer.customerAccounts.map((c) => c.customerId);
 
   return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select id from public.return_requests where id = ${returnRequestId} for update`
+    );
+
     const [ret] = await tx
       .select()
       .from(returnRequests)
@@ -672,6 +745,49 @@ export async function requestReturnRefundAtomic(
 
     if (!ret || !customerIds.includes(ret.customerId)) {
       throw new AppError("NOT_FOUND", "Return request not found.");
+    }
+
+    // Scoped idempotent replay (handles both automated and manual-review queued refunds)
+    const [replayedByKey] = await tx
+      .select({
+        id: returnRequests.id,
+        status: returnRequests.status,
+        refundAmountCents: returnRequests.refundAmountCents,
+      })
+      .from(returnRequests)
+      .where(
+        and(
+          eq(returnRequests.merchantId, ret.merchantId),
+          eq(returnRequests.customerId, ret.customerId),
+          eq(returnRequests.refundIdempotencyKey, idempotencyKey)
+        )
+      )
+      .limit(1);
+
+    if (replayedByKey) {
+      if (replayedByKey.id !== ret.id) {
+        throw new AppError(
+          "CONFLICT",
+          "Idempotency key has already been used for a different return refund."
+        );
+      }
+      return {
+        status: replayedByKey.status,
+        refundAmountCents: replayedByKey.refundAmountCents ?? 0,
+      };
+    }
+
+    const [existingExchangeOrder] = await tx
+      .select({ id: exchangeOrders.id })
+      .from(exchangeOrders)
+      .where(eq(exchangeOrders.returnRequestId, ret.id))
+      .limit(1);
+
+    if (existingExchangeOrder) {
+      throw new AppError(
+        "CONFLICT",
+        "Cannot request a refund after an exchange order has already been created."
+      );
     }
 
     const [existingRefundEvent] = await tx
@@ -686,10 +802,10 @@ export async function requestReturnRefundAtomic(
       .limit(1);
 
     if (existingRefundEvent) {
-      return {
-        status: ret.status,
-        refundAmountCents: ret.refundAmountCents ?? 0,
-      };
+      throw new AppError(
+        "CONFLICT",
+        "A simulated refund has already been issued for this return."
+      );
     }
 
     assertValidReturnTransition(ret.status as ReturnStatus, "REFUND_REQUESTED");
@@ -750,6 +866,7 @@ export async function requestReturnRefundAtomic(
       .set({
         status: nextStatus,
         refundAmountCents,
+        refundIdempotencyKey: idempotencyKey,
         resolutionOutcome: ret.requiresManualReview
           ? "refund_pending_review"
           : "refund_issued_simulated",

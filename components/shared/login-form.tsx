@@ -50,13 +50,24 @@ export function LoginForm({
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
 
+  const allowQuickFill =
+    process.env.NEXT_PUBLIC_ENABLE_DEMO_ACCOUNTS === "true" ||
+    process.env.NODE_ENV !== "production";
+
   function fillDemoAccount(demoEmail: string) {
+    if (!allowQuickFill) return;
     setEmail(demoEmail);
     setPassword("RetainDemo!2026");
   }
 
   return (
-    <div className="grid w-full max-w-4xl gap-6 lg:grid-cols-[1fr_340px]">
+    <div
+      className={
+        allowQuickFill
+          ? "grid w-full max-w-4xl gap-6 lg:grid-cols-[1fr_340px]"
+          : "w-full max-w-md"
+      }
+    >
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Sign in to RetainOS</CardTitle>
@@ -132,41 +143,43 @@ export function LoginForm({
         </CardContent>
       </Card>
 
-      <Card className="bg-surface-muted/60">
-        <CardHeader>
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-accent" />
-            <CardTitle>Demo Workspace Accounts</CardTitle>
-          </div>
-          <CardDescription>
-            Seeded Supabase Auth identities for local scenario testing.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-2.5">
-          {DEMO_ACCOUNTS.map((acct) => (
-            <button
-              key={acct.email}
-              type="button"
-              onClick={() => fillDemoAccount(acct.email)}
-              className="w-full rounded-md border border-border bg-surface p-2.5 text-left transition-colors hover:border-accent/50 hover:bg-accent-soft/40 cursor-pointer"
-            >
-              <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                {acct.role === "merchant" ? (
-                  <Store className="h-3.5 w-3.5 text-accent shrink-0" />
-                ) : (
-                  <User className="h-3.5 w-3.5 text-zinc-600 shrink-0" />
-                )}
-                <span className="truncate">{acct.label}</span>
-              </div>
-              <p className="mt-0.5 text-[11px] text-muted-foreground">{acct.hint}</p>
-              <p className="mt-1 font-mono text-[11px] text-zinc-500">{acct.email}</p>
-            </button>
-          ))}
-          <p className="pt-1 text-[11px] text-muted-foreground">
-            Click any card to prefill credentials, then click <strong>Sign in</strong>.
-          </p>
-        </CardContent>
-      </Card>
+      {allowQuickFill ? (
+        <Card className="bg-surface-muted/60">
+          <CardHeader>
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-accent" />
+              <CardTitle>Demo Workspace Accounts</CardTitle>
+            </div>
+            <CardDescription>
+              Seeded Supabase Auth identities for local scenario testing.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-2.5">
+            {DEMO_ACCOUNTS.map((acct) => (
+              <button
+                key={acct.email}
+                type="button"
+                onClick={() => fillDemoAccount(acct.email)}
+                className="w-full rounded-md border border-border bg-surface p-2.5 text-left transition-colors hover:border-accent/50 hover:bg-accent-soft/40 cursor-pointer"
+              >
+                <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                  {acct.role === "merchant" ? (
+                    <Store className="h-3.5 w-3.5 text-accent shrink-0" />
+                  ) : (
+                    <User className="h-3.5 w-3.5 text-zinc-600 shrink-0" />
+                  )}
+                  <span className="truncate">{acct.label}</span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">{acct.hint}</p>
+                <p className="mt-1 font-mono text-[11px] text-zinc-500">{acct.email}</p>
+              </button>
+            ))}
+            <p className="pt-1 text-[11px] text-muted-foreground">
+              Click any card to prefill credentials, then click <strong>Sign in</strong>.
+            </p>
+          </CardContent>
+        </Card>
+      ) : null}
     </div>
   );
 }

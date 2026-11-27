@@ -104,18 +104,27 @@ export const exchangeOrders = pgTable(
   },
   (t) => [
     uniqueIndex("exchange_orders_offer_uidx").on(t.exchangeOfferId),
+    uniqueIndex("exchange_orders_return_request_uidx").on(t.returnRequestId),
     uniqueIndex("exchange_orders_merchant_number_uidx").on(
       t.merchantId,
       t.exchangeOrderNumber
     ),
     uniqueIndex("exchange_orders_idempotency_uidx")
-      .on(t.merchantId, t.idempotencyKey)
+      .on(t.merchantId, t.customerId, t.idempotencyKey)
       .where(sql`${t.idempotencyKey} is not null`),
     index("exchange_orders_customer_created_idx").on(
       t.customerId,
       t.createdAt
     ),
     index("exchange_orders_merchant_status_idx").on(t.merchantId, t.status),
+    check(
+      "exchange_orders_subtotal_nonneg",
+      sql`${t.replacementSubtotalCents} >= 0`
+    ),
+    check(
+      "exchange_orders_credit_nonneg",
+      sql`${t.originalCreditCents} >= 0`
+    ),
   ]
 ).enableRLS();
 

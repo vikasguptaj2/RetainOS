@@ -75,6 +75,7 @@ export async function createSimulatedOrder(
         const [existingOrder] = await tx
           .select({
             id: orders.id,
+            customerId: orders.customerId,
             orderNumber: orders.orderNumber,
             totalCents: orders.totalCents,
             currency: orders.currency,
@@ -84,6 +85,12 @@ export async function createSimulatedOrder(
           .limit(1);
 
         if (existingOrder) {
+          if (existingOrder.customerId !== customerAccount.customerId) {
+            throw new AppError(
+              "CONFLICT",
+              "Idempotency key belongs to another customer order."
+            );
+          }
           return {
             orderId: existingOrder.id,
             orderNumber: existingOrder.orderNumber,
@@ -94,7 +101,7 @@ export async function createSimulatedOrder(
       }
     }
 
-    // Collapse duplicate variant lines in cart safely
+    // Collapse duplicate variant lines and sort variant IDs to prevent lock-order deadlocks
     const qtyByVariant = new Map<string, number>();
     for (const item of items) {
       qtyByVariant.set(
@@ -103,7 +110,7 @@ export async function createSimulatedOrder(
       );
     }
 
-    const variantIds = [...qtyByVariant.keys()];
+    const variantIds = [...qtyByVariant.keys()].sort();
     const variantRows = await tx
       .select({
         variantId: productVariants.id,
@@ -136,7 +143,8 @@ export async function createSimulatedOrder(
     }
 
     let subtotalCents = 0;
-    const preparedLines = variantRows.map((row) => {
+    const preparedLines = variantIds.map((vid) => {
+      const row = variantRows.find((r) => r.variantId === vid)!;
       const quantity = qtyByVariant.get(row.variantId)!;
       const lineTotalCents = row.priceCents * quantity;
       subtotalCents += lineTotalCents;

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { createContext, use, useSyncExternalStore } from "react";
+import { createContext, use, useSyncExternalStore, type ReactNode } from "react";
 
 export interface CartItem {
   variantId: string;
@@ -18,18 +18,21 @@ export interface CartItem {
   maxStock: number;
 }
 
-interface CartContextValue {
-  items: CartItem[];
-  merchantSlug: string | null;
-  itemCount: number;
-  subtotalCents: number;
+interface CartActions {
   addItem: (item: Omit<CartItem, "quantity">, quantity?: number) => void;
   updateQuantity: (variantId: string, quantity: number) => void;
   removeItem: (variantId: string) => void;
   clearCart: () => void;
 }
 
-const CartContext = createContext<CartContextValue | null>(null);
+interface CartContextValue extends CartActions {
+  items: CartItem[];
+  merchantSlug: string | null;
+  itemCount: number;
+  subtotalCents: number;
+}
+
+const CartContext = createContext<CartActions | null>(null);
 const CART_STORAGE_KEY = "retainos.demo.cart.v1";
 const CART_CHANGE_EVENT = "retainos:cart-change";
 const EMPTY_CART: CartItem[] = [];
@@ -84,65 +87,83 @@ function writeCart(next: CartItem[]) {
   }
 }
 
-export function CartProvider({ children }: { children: React.ReactNode }) {
+function addCartItem(incoming: Omit<CartItem, "quantity">, quantity = 1) {
+  const prev = getCartSnapshot();
+  // Enforce single-merchant cart cleanly so checkout order belongs to one merchant tenant
+  const sameMerchantItems =
+    prev.length > 0 && prev[0].merchantSlug !== incoming.merchantSlug
+      ? []
+      : prev;
+
+  const existing = sameMerchantItems.find(
+    (i) => i.variantId === incoming.variantId
+  );
+  const next = existing
+    ? sameMerchantItems.map((i) =>
+        i.variantId === incoming.variantId
+          ? {
+              ...i,
+              quantity: Math.min(i.maxStock, i.quantity + quantity),
+            }
+          : i
+      )
+    : [
+        ...sameMerchantItems,
+        {
+          ...incoming,
+          quantity: Math.max(1, Math.min(incoming.maxStock, quantity)),
+        },
+      ];
+  writeCart(next);
+}
+
+function updateCartItemQuantity(variantId: string, quantity: number) {
+  if (quantity <= 0) {
+    removeCartItem(variantId);
+    return;
+  }
+  const next = getCartSnapshot().map((i) =>
+    i.variantId === variantId
+      ? { ...i, quantity: Math.min(i.maxStock, Math.max(1, quantity)) }
+      : i
+  );
+  writeCart(next);
+}
+
+function removeCartItem(variantId: string) {
+  const next = getCartSnapshot().filter((i) => i.variantId !== variantId);
+  writeCart(next);
+}
+
+function clearCartItems() {
+  writeCart(EMPTY_CART);
+}
+
+const CART_ACTIONS: CartActions = {
+  addItem: addCartItem,
+  updateQuantity: updateCartItemQuantity,
+  removeItem: removeCartItem,
+  clearCart: clearCartItems,
+};
+
+export function CartProvider({ children }: { children: ReactNode }) {
+  return (
+    <CartContext.Provider value={CART_ACTIONS}>{children}</CartContext.Provider>
+  );
+}
+
+export function useCart(): CartContextValue {
+  const actions = use(CartContext);
+  if (!actions) {
+    throw new Error("useCart must be used within CartProvider");
+  }
+  // Subscribe per consumer rather than propagating store snapshots across <Suspense>
+  // from CartProvider, so late-streaming headers always hydrate against getServerCartSnapshot.
   const items = useSyncExternalStore(
     subscribeToCart,
     getCartSnapshot,
     getServerCartSnapshot
   );
-
-  function addItem(incoming: Omit<CartItem, "quantity">, quantity = 1) {
-    const prev = getCartSnapshot();
-    // Enforce single-merchant cart cleanly so checkout order belongs to one merchant tenant
-    const sameMerchantItems =
-      prev.length > 0 && prev[0].merchantSlug !== incoming.merchantSlug
-        ? []
-        : prev;
-
-    const existing = sameMerchantItems.find(
-      (i) => i.variantId === incoming.variantId
-    );
-    const next = existing
-      ? sameMerchantItems.map((i) =>
-          i.variantId === incoming.variantId
-            ? {
-                ...i,
-                quantity: Math.min(i.maxStock, i.quantity + quantity),
-              }
-            : i
-        )
-      : [
-          ...sameMerchantItems,
-          {
-            ...incoming,
-            quantity: Math.max(1, Math.min(incoming.maxStock, quantity)),
-          },
-        ];
-    writeCart(next);
-  }
-
-  function updateQuantity(variantId: string, quantity: number) {
-    if (quantity <= 0) {
-      removeItem(variantId);
-      return;
-    }
-    const next = getCartSnapshot().map((i) =>
-      i.variantId === variantId
-        ? { ...i, quantity: Math.min(i.maxStock, Math.max(1, quantity)) }
-        : i
-    );
-    writeCart(next);
-  }
-
-  function removeItem(variantId: string) {
-    const next = getCartSnapshot().filter((i) => i.variantId !== variantId);
-    writeCart(next);
-  }
-
-  function clearCart() {
-    writeCart(EMPTY_CART);
-  }
-
   const itemCount = items.reduce((sum, i) => sum + i.quantity, 0);
   const subtotalCents = items.reduce(
     (sum, i) => sum + i.priceCents * i.quantity,
@@ -150,28 +171,11 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   );
   const merchantSlug = items[0]?.merchantSlug ?? null;
 
-  return (
-    <CartContext
-      value={{
-        items,
-        merchantSlug,
-        itemCount,
-        subtotalCents,
-        addItem,
-        updateQuantity,
-        removeItem,
-        clearCart,
-      }}
-    >
-      {children}
-    </CartContext>
-  );
-}
-
-export function useCart(): CartContextValue {
-  const ctx = use(CartContext);
-  if (!ctx) {
-    throw new Error("useCart must be used within CartProvider");
-  }
-  return ctx;
+  return {
+    ...actions,
+    items,
+    merchantSlug,
+    itemCount,
+    subtotalCents,
+  };
 }

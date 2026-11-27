@@ -36,6 +36,9 @@ export interface TroubleshootingStep {
   title: string;
   instruction: string;
   expectedOutcome: string;
+  sourceDocumentId?: string | null;
+  sourceTitle?: string | null;
+  retrievalMode?: string;
 }
 
 export const returnPolicies = pgTable(
@@ -115,6 +118,7 @@ export const returnRequests = pgTable(
     refundAmountCents: integer("refund_amount_cents"),
     currency: text("currency").default("USD").notNull(),
     idempotencyKey: text("idempotency_key"),
+    refundIdempotencyKey: text("refund_idempotency_key"),
     requestedAt: timestamp("requested_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -132,8 +136,11 @@ export const returnRequests = pgTable(
       t.returnNumber
     ),
     uniqueIndex("return_requests_idempotency_uidx")
-      .on(t.merchantId, t.idempotencyKey)
+      .on(t.merchantId, t.customerId, t.idempotencyKey)
       .where(sql`${t.idempotencyKey} is not null`),
+    uniqueIndex("return_requests_refund_idempotency_uidx")
+      .on(t.merchantId, t.customerId, t.refundIdempotencyKey)
+      .where(sql`${t.refundIdempotencyKey} is not null`),
     index("return_requests_customer_created_idx").on(
       t.customerId,
       t.createdAt
@@ -144,6 +151,10 @@ export const returnRequests = pgTable(
       t.createdAt
     ),
     index("return_requests_order_id_idx").on(t.orderId),
+    check(
+      "return_requests_refund_nonneg",
+      sql`${t.refundAmountCents} is null or ${t.refundAmountCents} >= 0`
+    ),
   ]
 ).enableRLS();
 

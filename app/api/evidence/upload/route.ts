@@ -5,6 +5,9 @@ import { enforceRateLimit } from "@/lib/security/rate-limit";
 import { uploadReturnEvidenceFile } from "@/features/evidence/service";
 import { toPublicErrorResponse } from "@/lib/utils/errors";
 
+// Keep server upload under Vercel Serverless 4.5 MB request body ceiling
+const SERVERLESS_MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+
 export async function POST(request: Request) {
   try {
     const viewer = await requireViewerForApi();
@@ -14,6 +17,26 @@ export async function POST(request: Request) {
       windowMs: 10 * 60 * 1000,
     });
 
+    const contentLengthHeader = request.headers.get("content-length");
+    if (contentLengthHeader) {
+      const parsedLength = Number(contentLengthHeader);
+      if (
+        Number.isFinite(parsedLength) &&
+        parsedLength > SERVERLESS_MAX_UPLOAD_BYTES + 100_000
+      ) {
+        return NextResponse.json(
+          {
+            error: {
+              code: "UPLOAD_INVALID",
+              message:
+                "Compressed evidence payload exceeds the 4 MB API upload limit. Please use a smaller JPEG/PNG/WebP photo.",
+            },
+          },
+          { status: 413 }
+        );
+      }
+    }
+
     const formData = await request.formData();
     const returnRequestId = String(formData.get("returnRequestId") ?? "");
     const caption = formData.get("caption");
@@ -21,8 +44,26 @@ export async function POST(request: Request) {
 
     if (!returnRequestId || !(file instanceof File)) {
       return NextResponse.json(
-        { error: { code: "VALIDATION_ERROR", message: "Return ID and image file are required." } },
+        {
+          error: {
+            code: "VALIDATION_ERROR",
+            message: "Return ID and image file are required.",
+          },
+        },
         { status: 400 }
+      );
+    }
+
+    if (file.size > SERVERLESS_MAX_UPLOAD_BYTES) {
+      return NextResponse.json(
+        {
+          error: {
+            code: "UPLOAD_INVALID",
+            message:
+              "Image exceeds the 4 MB serverless request ceiling after compression.",
+          },
+        },
+        { status: 413 }
       );
     }
 

@@ -35,12 +35,12 @@ function buildClientIdempotencyKey(suffix: string): string {
 }
 
 async function compressImageIfNeeded(file: File): Promise<File> {
-  if (typeof document === "undefined" || file.size <= 700_000) {
+  if (typeof document === "undefined" || file.size <= 500_000) {
     return file;
   }
   try {
     const bitmap = await createImageBitmap(file);
-    const maxDim = 1600;
+    const maxDim = 1400;
     const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
     const width = Math.max(1, Math.round(bitmap.width * scale));
     const height = Math.max(1, Math.round(bitmap.height * scale));
@@ -51,7 +51,7 @@ async function compressImageIfNeeded(file: File): Promise<File> {
     if (!ctx) return file;
     ctx.drawImage(bitmap, 0, 0, width, height);
     const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, "image/webp", 0.85)
+      canvas.toBlob(resolve, "image/webp", 0.8)
     );
     if (!blob) return file;
     return new File([blob], file.name.replace(/\.[^.]+$/, ".webp"), {
@@ -521,9 +521,16 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
                         key={step.stepNumber}
                         className="rounded-md border border-border bg-background p-3 text-xs"
                       >
-                        <p className="font-semibold text-foreground">
-                          Step {step.stepNumber}: {step.title}
-                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="font-semibold text-foreground">
+                            Step {step.stepNumber}: {step.title}
+                          </p>
+                          {step.sourceTitle ? (
+                            <span className="font-mono text-[10px] text-muted-foreground">
+                              Source: {step.sourceTitle}
+                            </span>
+                          ) : null}
+                        </div>
                         <p className="mt-1 leading-relaxed text-muted-foreground">
                           {step.instruction}
                         </p>
@@ -740,7 +747,9 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
                         day: "numeric",
                         hour: "numeric",
                         minute: "2-digit",
-                      })}
+                        timeZone: "UTC",
+                      })}{" "}
+                      UTC
                     </p>
                   </li>
                 ))}
