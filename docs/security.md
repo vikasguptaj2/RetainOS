@@ -22,3 +22,9 @@
 - Bucket is private (`public: false`, 50 MB bucket cap, JPEG/PNG/WebP allowlist).
 - Application enforces a 10 MB per-file validation threshold alongside a 4 MB serverless request ceiling in `/api/evidence/upload` (paired with client-side WebP compression above 500 KB), magic-byte inspection (`detectImageMimeFromBytes`), scoped path naming (`merchantId/customerId/returnRequestId/evidenceId.ext`), Storage object rollback if database persistence fails, and short-lived signed URL redirects via `/api/evidence/[evidenceId]` (plus server-only `getAuthorizedEvidenceBytes` for future Vision AI inspection).
 - Storage policies (`db/sql/0002_storage_policies.sql`) restrict object reads/writes to the owning customer or active members of that merchant tenant and should be applied in Supabase Dashboard SQL Editor (`storage.objects` is owned by `supabase_storage_admin`).
+
+## AI Guardrails & Authority Boundaries (P1)
+- Untrusted customer statements, image captions, reviews, and retrieved chunks are wrapped in `<untrusted_context>` delimiters (`ai/prompts/system.ts`) before model calls.
+- Financial authority stays strictly in deterministic server code (`features/exchanges/margin-calculator.ts`): any AI-proposed exchange variant outside the server-vetted pool is rejected, COGS/margins (`costCents`, `projectedMarginBps`) are stripped from customer DTOs and prompt contexts, and explicit customer confirmation is required to execute swaps or refunds.
+- AI Vision evidence assessments cannot clear high-value/uncertain manual review thresholds or auto-reject returns; uploaded private evidence blobs stay intact even if AI inference fails.
+- All AI tool executors (`ai/tools/executors.ts`) enforce verified `merchantId`/`customerId` scoping and record redacted summaries cleanly into `ai_tool_events`.

@@ -1,8 +1,10 @@
 import "server-only";
 import {
   getConfiguredFallbackProviders,
+  getEmbeddingCandidateCredentials,
   getProviderCredentials,
   getServerEnv,
+  type EmbeddingCredentials,
 } from "@/lib/env/server";
 import {
   selectAICapabilityRoute,
@@ -18,6 +20,14 @@ export interface AIExecutionConfig {
   maxRetries: number;
   timeoutMs: number;
   route: AICapabilityResolution;
+}
+
+export interface EmbeddingExecutionConfig {
+  timeoutMs: number;
+  maxRetries: number;
+  candidates: EmbeddingCredentials[];
+  mode: "provider_ready" | "keyword_only";
+  reason: string;
 }
 
 /**
@@ -50,5 +60,33 @@ export function resolveAICapability(
     maxRetries: env.AI_MAX_RETRIES,
     timeoutMs: env.AI_REQUEST_TIMEOUT_MS,
     route,
+  };
+}
+
+/**
+ * Resolves embedding routing independently of language generation routing so
+ * OpenRouter/Groq are never mistakenly invoked for vector generation.
+ */
+export function resolveEmbeddingCapability(): EmbeddingExecutionConfig {
+  const env = getServerEnv();
+  const candidates = getEmbeddingCandidateCredentials();
+
+  if (candidates.length === 0) {
+    return {
+      timeoutMs: env.AI_REQUEST_TIMEOUT_MS,
+      maxRetries: env.AI_MAX_RETRIES,
+      candidates: [],
+      mode: "keyword_only",
+      reason:
+        "No embedding API credentials configured (Google or OpenAI); using PostgreSQL full-text keyword search.",
+    };
+  }
+
+  return {
+    timeoutMs: env.AI_REQUEST_TIMEOUT_MS,
+    maxRetries: env.AI_MAX_RETRIES,
+    candidates,
+    mode: "provider_ready",
+    reason: `Embedding primary ${candidates[0].provider} (${candidates[0].model}, ${candidates[0].dimensions}d) ready.`,
   };
 }

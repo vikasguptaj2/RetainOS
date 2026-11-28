@@ -11,6 +11,7 @@ async function KnowledgeContent() {
     <KnowledgeEditorClient
       documents={data.documents}
       products={data.products}
+      indexStats={data.indexStats}
     />
   );
 }

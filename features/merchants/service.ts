@@ -1,8 +1,9 @@
 import "server-only";
-import { and, asc, desc, eq, ilike, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   aiSessions,
+  aiToolEvents,
   auditLogs,
   categories,
   customers,
@@ -30,6 +31,10 @@ import {
   returnRequests,
   returnStatusHistory,
 } from "@/db/schema";
+import {
+  getMerchantKnowledgeIndexStats,
+  indexMerchantKnowledgeChunks,
+} from "@/ai/retrieval/indexing";
 import { generateExchangeOffersForReturn } from "@/features/exchanges/service";
 import {
   assertValidReturnTransition,
@@ -130,78 +135,108 @@ export async function getMerchantReturnDetail(
 
   if (!ret) return null;
 
-  const [items, evidence, assessments, offers, history, exchangeOrderRows] =
-    await Promise.all([
-      db
-        .select({
-          id: returnItems.id,
-          quantity: returnItems.quantity,
-          reason: returnItems.reason,
-          unitPriceCents: returnItems.unitPriceCents,
-          unitCostCents: returnItems.unitCostCents,
-          currency: returnItems.currency,
-          sku: productVariants.sku,
-          productName: products.name,
-          variantTitle: productVariants.title,
-        })
-        .from(returnItems)
-        .innerJoin(
-          productVariants,
-          eq(returnItems.variantId, productVariants.id)
+  const [
+    items,
+    evidence,
+    assessments,
+    offers,
+    history,
+    exchangeOrderRows,
+    sessionRows,
+  ] = await Promise.all([
+    db
+      .select({
+        id: returnItems.id,
+        quantity: returnItems.quantity,
+        reason: returnItems.reason,
+        unitPriceCents: returnItems.unitPriceCents,
+        unitCostCents: returnItems.unitCostCents,
+        currency: returnItems.currency,
+        sku: productVariants.sku,
+        productName: products.name,
+        variantTitle: productVariants.title,
+      })
+      .from(returnItems)
+      .innerJoin(
+        productVariants,
+        eq(returnItems.variantId, productVariants.id)
+      )
+      .innerJoin(products, eq(productVariants.productId, products.id))
+      .where(eq(returnItems.returnRequestId, ret.id)),
+    db
+      .select()
+      .from(returnEvidence)
+      .where(
+        and(
+          eq(returnEvidence.returnRequestId, ret.id),
+          isNull(returnEvidence.deletedAt)
         )
-        .innerJoin(products, eq(productVariants.productId, products.id))
-        .where(eq(returnItems.returnRequestId, ret.id)),
-      db
-        .select()
-        .from(returnEvidence)
-        .where(
-          and(
-            eq(returnEvidence.returnRequestId, ret.id),
-            isNull(returnEvidence.deletedAt)
-          )
-        )
-        .orderBy(desc(returnEvidence.createdAt)),
-      db
-        .select()
-        .from(evidenceAssessments)
-        .where(eq(evidenceAssessments.returnRequestId, ret.id))
-        .orderBy(desc(evidenceAssessments.createdAt)),
-      db
-        .select({
-          id: exchangeOffers.id,
-          offerRank: exchangeOffers.offerRank,
-          offerReason: exchangeOffers.offerReason,
-          originalItemValueCents: exchangeOffers.originalItemValueCents,
-          offeredVariantPriceCents: exchangeOffers.offeredVariantPriceCents,
-          discountCents: exchangeOffers.discountCents,
-          netPriceDifferenceCents: exchangeOffers.netPriceDifferenceCents,
-          projectedMarginCents: exchangeOffers.projectedMarginCents,
-          projectedMarginBps: exchangeOffers.projectedMarginBps,
-          currency: exchangeOffers.currency,
-          status: exchangeOffers.status,
-          sku: productVariants.sku,
-          productName: products.name,
-          variantTitle: productVariants.title,
-        })
-        .from(exchangeOffers)
-        .innerJoin(
-          productVariants,
-          eq(exchangeOffers.offeredVariantId, productVariants.id)
-        )
-        .innerJoin(products, eq(productVariants.productId, products.id))
-        .where(eq(exchangeOffers.returnRequestId, ret.id))
-        .orderBy(asc(exchangeOffers.offerRank)),
-      db
-        .select()
-        .from(returnStatusHistory)
-        .where(eq(returnStatusHistory.returnRequestId, ret.id))
-        .orderBy(asc(returnStatusHistory.createdAt)),
-      db
-        .select()
-        .from(exchangeOrders)
-        .where(eq(exchangeOrders.returnRequestId, ret.id))
-        .limit(1),
-    ]);
+      )
+      .orderBy(desc(returnEvidence.createdAt)),
+    db
+      .select()
+      .from(evidenceAssessments)
+      .where(eq(evidenceAssessments.returnRequestId, ret.id))
+      .orderBy(desc(evidenceAssessments.createdAt)),
+    db
+      .select({
+        id: exchangeOffers.id,
+        offerRank: exchangeOffers.offerRank,
+        offerReason: exchangeOffers.offerReason,
+        originalItemValueCents: exchangeOffers.originalItemValueCents,
+        offeredVariantPriceCents: exchangeOffers.offeredVariantPriceCents,
+        discountCents: exchangeOffers.discountCents,
+        netPriceDifferenceCents: exchangeOffers.netPriceDifferenceCents,
+        projectedMarginCents: exchangeOffers.projectedMarginCents,
+        projectedMarginBps: exchangeOffers.projectedMarginBps,
+        currency: exchangeOffers.currency,
+        status: exchangeOffers.status,
+        sku: productVariants.sku,
+        productName: products.name,
+        variantTitle: productVariants.title,
+      })
+      .from(exchangeOffers)
+      .innerJoin(
+        productVariants,
+        eq(exchangeOffers.offeredVariantId, productVariants.id)
+      )
+      .innerJoin(products, eq(productVariants.productId, products.id))
+      .where(eq(exchangeOffers.returnRequestId, ret.id))
+      .orderBy(asc(exchangeOffers.offerRank)),
+    db
+      .select()
+      .from(returnStatusHistory)
+      .where(eq(returnStatusHistory.returnRequestId, ret.id))
+      .orderBy(asc(returnStatusHistory.createdAt)),
+    db
+      .select()
+      .from(exchangeOrders)
+      .where(eq(exchangeOrders.returnRequestId, ret.id))
+      .limit(1),
+    db
+      .select()
+      .from(aiSessions)
+      .where(eq(aiSessions.returnRequestId, ret.id))
+      .orderBy(desc(aiSessions.createdAt))
+      .limit(20),
+  ]);
+
+  const sessionIds = sessionRows.map((s) => s.id);
+  const toolEventRows =
+    sessionIds.length > 0
+      ? await db
+          .select()
+          .from(aiToolEvents)
+          .where(inArray(aiToolEvents.aiSessionId, sessionIds))
+          .orderBy(asc(aiToolEvents.createdAt))
+      : [];
+
+  const toolsBySession = new Map<string, typeof toolEventRows>();
+  for (const ev of toolEventRows) {
+    const list = toolsBySession.get(ev.aiSessionId) ?? [];
+    list.push(ev);
+    toolsBySession.set(ev.aiSessionId, list);
+  }
 
   return {
     returnRequest: ret,
@@ -211,6 +246,10 @@ export async function getMerchantReturnDetail(
     offers,
     history,
     exchangeOrder: exchangeOrderRows[0] ?? null,
+    aiSessions: sessionRows.map((s) => ({
+      ...s,
+      toolEvents: toolsBySession.get(s.id) ?? [],
+    })),
   };
 }
 
@@ -723,7 +762,7 @@ export async function createMerchantProduct(params: {
 }
 
 export async function getMerchantPolicyAndKnowledge(merchantId: string) {
-  const [policyRows, docs, auditRows, prodList, unreadNotifs] =
+  const [policyRows, docs, auditRows, prodList, unreadNotifs, indexStats] =
     await Promise.all([
       db
         .select()
@@ -771,6 +810,7 @@ export async function getMerchantPolicyAndKnowledge(merchantId: string) {
             eq(notifications.isRead, false)
           )
         ),
+      getMerchantKnowledgeIndexStats(merchantId),
     ]);
 
   return {
@@ -779,6 +819,7 @@ export async function getMerchantPolicyAndKnowledge(merchantId: string) {
     auditLogs: auditRows,
     products: prodList,
     unreadNotificationsCount: Number(unreadNotifs[0]?.count ?? 0),
+    indexStats,
   };
 }
 
@@ -865,7 +906,7 @@ export async function createMerchantKnowledgeDoc(params: {
     .map((p) => p.trim())
     .filter(Boolean);
 
-  await db.transaction(async (tx) => {
+  const createdDocId = await db.transaction(async (tx) => {
     const [doc] = await tx
       .insert(knowledgeDocuments)
       .values({
@@ -901,7 +942,17 @@ export async function createMerchantKnowledgeDoc(params: {
       entityType: "knowledge_document",
       entityId: doc.id,
     });
+
+    return doc.id;
   });
+
+  // Best-effort pgvector embedding generation when embedding credentials are configured
+  const indexResult = await indexMerchantKnowledgeChunks({
+    merchantId: params.merchantId,
+    documentId: createdDocId,
+  }).catch(() => null);
+
+  return { documentId: createdDocId, indexResult };
 }
 
 
@@ -1098,19 +1149,64 @@ export async function markMerchantNotificationRead(params: {
 }
 
 export async function listMerchantAISessions(merchantId: string) {
-  return db
+  const sessions = await db
     .select({
       id: aiSessions.id,
+      returnRequestId: aiSessions.returnRequestId,
       engineName: aiSessions.engineName,
       provider: aiSessions.provider,
       modelId: aiSessions.modelId,
       status: aiSessions.status,
+      inputSummaryJson: aiSessions.inputSummaryJson,
       decisionSummary: aiSessions.decisionSummary,
       latencyMs: aiSessions.latencyMs,
+      tokenUsageJson: aiSessions.tokenUsageJson,
+      errorMessage: aiSessions.errorMessage,
       createdAt: aiSessions.createdAt,
+      completedAt: aiSessions.completedAt,
     })
     .from(aiSessions)
     .where(eq(aiSessions.merchantId, merchantId))
     .orderBy(desc(aiSessions.createdAt))
     .limit(40);
+
+  const sessionIds = sessions.map((s) => s.id);
+  const events =
+    sessionIds.length > 0
+      ? await db
+          .select({
+            id: aiToolEvents.id,
+            aiSessionId: aiToolEvents.aiSessionId,
+            toolName: aiToolEvents.toolName,
+            status: aiToolEvents.status,
+            durationMs: aiToolEvents.durationMs,
+            errorMessage: aiToolEvents.errorMessage,
+            createdAt: aiToolEvents.createdAt,
+          })
+          .from(aiToolEvents)
+          .where(inArray(aiToolEvents.aiSessionId, sessionIds))
+          .orderBy(asc(aiToolEvents.createdAt))
+      : [];
+
+  const eventsBySession = new Map<string, typeof events>();
+  for (const ev of events) {
+    const arr = eventsBySession.get(ev.aiSessionId) ?? [];
+    arr.push(ev);
+    eventsBySession.set(ev.aiSessionId, arr);
+  }
+
+  return sessions.map((s) => ({
+    ...s,
+    executionMode:
+      typeof s.inputSummaryJson?.executionMode === "string"
+        ? s.inputSummaryJson.executionMode
+        : s.provider === "deterministic"
+          ? "deterministic"
+          : "ai",
+    fallbackReason:
+      typeof s.inputSummaryJson?.fallbackReason === "string"
+        ? s.inputSummaryJson.fallbackReason
+        : null,
+    toolEvents: eventsBySession.get(s.id) ?? [],
+  }));
 }

@@ -27,6 +27,7 @@ export interface RootCauseFindingRow {
   reviewSignalsCount: number;
   sourceMode: string;
   summary: string;
+  evidenceDigestJson?: Record<string, unknown> | null;
   recommendedAction: string | null;
   updatedAt: Date;
 }
@@ -124,74 +125,124 @@ export function RootCausePanel({
         </Card>
       ) : (
         <div className="grid gap-4">
-          {findings.map((finding) => (
-            <Card key={finding.id}>
-              <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <CardTitle className="text-base">{finding.productName}</CardTitle>
-                    <span className="font-mono text-xs text-muted-foreground">
-                      {finding.sku}
-                    </span>
-                    <Badge tone={severityTone(finding.severity)}>
-                      {finding.severity.toUpperCase()}
-                    </Badge>
-                    <Badge tone={statusTone(finding.status)}>
-                      {finding.status}
-                    </Badge>
-                    <Badge tone="neutral">
-                      {finding.sourceMode === "deterministic"
-                        ? "Deterministic Computation"
-                        : "AI Synthesis"}
-                    </Badge>
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    Dominant trigger:{" "}
-                    <span className="font-medium capitalize text-foreground">
-                      {finding.dominantReason.replaceAll("_", " ")}
-                    </span>{" "}
-                    · Return rate:{" "}
-                    <span className="font-mono font-medium text-foreground tabular-nums">
-                      {formatBpsAsPercent(finding.returnRateBps)}
-                    </span>{" "}
-                    ({finding.returnCount} returned / {finding.orderCount} ordered) ·{" "}
-                    {finding.reviewSignalsCount} corroborating review signals
-                  </p>
-                </div>
+          {findings.map((finding) => {
+            const aiHypothesis =
+              finding.evidenceDigestJson &&
+              typeof finding.evidenceDigestJson.aiHypothesis === "object" &&
+              finding.evidenceDigestJson.aiHypothesis !== null
+                ? (finding.evidenceDigestJson.aiHypothesis as {
+                    themeTitle?: string;
+                    complaintThemes?: string[];
+                    supportingEvidence?: string[];
+                    actionableRecommendation?: string;
+                    provider?: string;
+                    modelId?: string;
+                  })
+                : null;
 
-                <div className="flex flex-wrap gap-1.5">
-                  {(["open", "investigating", "mitigated", "dismissed"] as const).map(
-                    (st) => (
-                      <Button
-                        key={st}
-                        size="sm"
-                        variant={finding.status === st ? "primary" : "secondary"}
-                        disabled={isPending || finding.status === st}
-                        onClick={() => handleStatusChange(finding.id, st)}
+            return (
+              <Card key={finding.id}>
+                <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <CardTitle className="text-base">{finding.productName}</CardTitle>
+                      <span className="font-mono text-xs text-muted-foreground">
+                        {finding.sku}
+                      </span>
+                      <Badge tone={severityTone(finding.severity)}>
+                        {finding.severity.toUpperCase()}
+                      </Badge>
+                      <Badge tone={statusTone(finding.status)}>
+                        {finding.status}
+                      </Badge>
+                      <Badge
+                        tone={
+                          finding.sourceMode === "deterministic"
+                            ? "neutral"
+                            : "accent"
+                        }
                       >
-                        {st}
-                      </Button>
-                    )
-                  )}
-                </div>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <p className="text-xs leading-relaxed text-foreground">
-                  {finding.summary}
-                </p>
-                {finding.recommendedAction ? (
-                  <div className="rounded-md border border-border bg-surface-muted/50 px-3.5 py-2.5 text-xs">
-                    <span className="font-semibold text-foreground">
-                      Recommended Action:{" "}
-                    </span>
-                    <span className="text-muted-foreground">
-                      {finding.recommendedAction}
-                    </span>
+                        {finding.sourceMode === "deterministic"
+                          ? "SQL Calculated Only"
+                          : `AI Synthesis${aiHypothesis?.provider ? ` (${aiHypothesis.provider})` : ""}`}
+                      </Badge>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      <span className="font-semibold text-foreground">
+                        Calculated DB Metrics:{" "}
+                      </span>
+                      Trigger{" "}
+                      <span className="font-medium capitalize text-foreground">
+                        {finding.dominantReason.replaceAll("_", " ")}
+                      </span>{" "}
+                      · Rate:{" "}
+                      <span className="font-mono font-medium text-foreground tabular-nums">
+                        {formatBpsAsPercent(finding.returnRateBps)}
+                      </span>{" "}
+                      ({finding.returnCount} returned / {finding.orderCount} ordered) ·{" "}
+                      {finding.reviewSignalsCount} corroborating review signals
+                    </p>
                   </div>
-                ) : null}
-              </CardContent>
-            </Card>
-          ))}
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {(["open", "investigating", "mitigated", "dismissed"] as const).map(
+                      (st) => (
+                        <Button
+                          key={st}
+                          size="sm"
+                          variant={finding.status === st ? "primary" : "secondary"}
+                          disabled={isPending || finding.status === st}
+                          onClick={() => handleStatusChange(finding.id, st)}
+                        >
+                          {st}
+                        </Button>
+                      )
+                    )}
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  <div className="rounded-md border border-border bg-background p-3 space-y-1.5 text-xs">
+                    <p className="font-semibold text-foreground">
+                      {aiHypothesis?.themeTitle
+                        ? `AI Hypothesis: ${aiHypothesis.themeTitle}`
+                        : finding.sourceMode === "deterministic"
+                          ? "Calculated Summary"
+                          : "AI Complaint Hypothesis"}
+                    </p>
+                    <p className="leading-relaxed text-foreground">
+                      {finding.summary}
+                    </p>
+                    {aiHypothesis?.complaintThemes?.length ? (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {aiHypothesis.complaintThemes.map((theme) => (
+                          <Badge key={theme} tone="neutral">
+                            {theme}
+                          </Badge>
+                        ))}
+                      </div>
+                    ) : null}
+                    {aiHypothesis?.supportingEvidence?.length ? (
+                      <ul className="list-disc pl-4 text-[11px] text-muted-foreground space-y-0.5 pt-1">
+                        {aiHypothesis.supportingEvidence.map((ev) => (
+                          <li key={ev}>{ev}</li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                  {finding.recommendedAction ? (
+                    <div className="rounded-md border border-border bg-surface-muted/50 px-3.5 py-2.5 text-xs">
+                      <span className="font-semibold text-foreground">
+                        Recommended Action:{" "}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {finding.recommendedAction}
+                      </span>
+                    </div>
+                  ) : null}
+                </CardContent>
+              </Card>
+            );
+          })}
         </div>
       )}
     </div>

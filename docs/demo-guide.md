@@ -44,4 +44,12 @@ All seeded accounts share the demo password **`RetainDemo!2026`** (seeded idempo
 ### Scenario E — SKU Root Cause Radar & Negative Review Alignment
 1. Log in as **`merchant@apexpulse.demo`** and navigate to **`/merchant/root-cause`**.
 2. Click **Recompute SKU Intelligence**.
-3. **Expected Result:** High-return SKUs (`>= 2` returns or `>= 20%` return rate) such as **PulseBuds Pro ANC** / **AeroMesh** / **VoltCore** surface with severity badges, exact `returnCount / orderCount` basis-point rates, corroborating low-rating `product_reviews` sentiment count, and actionable QA/merchandising recommendations. Toggle status between `open`, `investigating`, `mitigated`, and `dismissed`.
+3. **Expected Result:** High-return SKUs (`>= 2` returns or `>= 20%` return rate) such as **PulseBuds Pro ANC** / **AeroMesh** / **VoltCore** surface with severity badges, **Calculated DB Metrics** (`returnCount / orderCount`, basis-point return rates, review signals), and clearly labeled **AI Hypothesis** themes + actionable QA/merchandising recommendations (or honest `SQL Calculated Only` summaries when AI credentials are unset). Toggle status between `open`, `investigating`, `mitigated`, and `dismissed`.
+
+---
+
+## P1 AI Verification & Observability Checks
+1. **Health & Model Verification (`/api/health`):** Call `/api/health` to confirm `configuredProviders` and `inferenceVerification.status` (`missing_credentials` vs `configured_unverified` vs `verified`). Append `?probe=1` after configuring keys to run live catalog + inference verification. Also run `node scripts/verify-ai-providers.mjs` from `retain/`.
+2. **Hybrid RAG Vector Indexing (`/merchant/knowledge`):** Click **Sync Embeddings** to embed published chunks into `knowledge_chunks.embedding` (1536d) idempotently, and watch **Hybrid RAG** retrieval citations (`hybrid_rrf` / `fts_keyword`) inside Customer Return Workspace.
+3. **Multimodal Vision Re-inspection (`/merchant/returns/[returnId]`):** Click **Run Vision AI Inspection** on an uploaded photo to test `getAuthorizedEvidenceBytes` → Vision structured assessment → `ai_sessions` + `ai_tool_events` logging.
+4. **Telemetry & Tool Trace (`/merchant/audit`):** Inspect execution mode (`ai` vs `deterministic`), provider/model, tool calls & durations, token usage (`in/out`), latency, and fallback reasons.

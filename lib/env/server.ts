@@ -48,8 +48,9 @@ const serverEnvSchema = z.object({
   OPENAI_API_KEY: optionalString(),
   OPENAI_MODEL: optionalString(),
 
-  EMBEDDING_PROVIDER: z.enum(["google"]).default("google"),
+  EMBEDDING_PROVIDER: z.enum(["google", "openai"]).default("google"),
   GEMINI_EMBEDDING_MODEL: optionalString(),
+  OPENAI_EMBEDDING_MODEL: optionalString(),
   GEMINI_EMBEDDING_DIMENSIONS: z.coerce
     .number()
     .int()
@@ -60,6 +61,13 @@ const serverEnvSchema = z.object({
 export type ServerEnv = z.infer<typeof serverEnvSchema>;
 
 let cachedServerEnv: ServerEnv | null = null;
+
+/**
+ * Clears cached validated server environment values (used in isolated tests).
+ */
+export function resetServerEnvCacheForTests(): void {
+  cachedServerEnv = null;
+}
 
 /**
  * Validates server-side environment variables while keeping AI keys optional.
@@ -116,6 +124,51 @@ export function getProviderCredentials(provider: AIProviderName): {
   }
 }
 
+export interface EmbeddingCredentials {
+  provider: "google" | "openai";
+  apiKey: string;
+  model: string;
+  dimensions: number;
+}
+
+/**
+ * Returns configured embedding candidates ordered by primary provider preference,
+ * strictly separate from chat/vision/tool routing (never uses OpenRouter/Groq).
+ */
+export function getEmbeddingCandidateCredentials(): EmbeddingCredentials[] {
+  const env = getServerEnv();
+  const dimensions = env.GEMINI_EMBEDDING_DIMENSIONS;
+  const order: Array<"google" | "openai"> =
+    env.EMBEDDING_PROVIDER === "openai"
+      ? ["openai", "google"]
+      : ["google", "openai"];
+
+  const results: EmbeddingCredentials[] = [];
+  for (const provider of order) {
+    if (provider === "google" && env.GOOGLE_GENERATIVE_AI_API_KEY) {
+      results.push({
+        provider: "google",
+        apiKey: env.GOOGLE_GENERATIVE_AI_API_KEY,
+        model: env.GEMINI_EMBEDDING_MODEL ?? "gemini-embedding-001",
+        dimensions,
+      });
+    }
+    if (provider === "openai" && env.OPENAI_API_KEY) {
+      results.push({
+        provider: "openai",
+        apiKey: env.OPENAI_API_KEY,
+        model: env.OPENAI_EMBEDDING_MODEL ?? "text-embedding-3-small",
+        dimensions,
+      });
+    }
+  }
+  return results;
+}
+
+export function getEmbeddingCredentials(): EmbeddingCredentials | null {
+  return getEmbeddingCandidateCredentials()[0] ?? null;
+}
+
 export function getConfiguredFallbackProviders(): AIProviderName[] {
   const env = getServerEnv();
   if (!env.AI_FALLBACK_ENABLED) return [];
@@ -124,4 +177,37 @@ export function getConfiguredFallbackProviders(): AIProviderName[] {
     .filter((item): item is AIProviderName =>
       aiProviderNameSchema.safeParse(item).success
     );
+}
+
+export function getConfiguredProvidersStatus(): Record<
+  AIProviderName,
+  { configured: boolean; configuredModel: string | null }
+> {
+  const env = getServerEnv();
+  return {
+    google: {
+      configured: Boolean(env.GOOGLE_GENERATIVE_AI_API_KEY),
+      configuredModel: env.GOOGLE_GENERATIVE_AI_API_KEY
+        ? (env.GEMINI_MODEL ?? "gemini-2.5-flash")
+        : null,
+    },
+    openrouter: {
+      configured: Boolean(env.OPENROUTER_API_KEY),
+      configuredModel: env.OPENROUTER_API_KEY
+        ? (env.OPENROUTER_MODEL ?? "openai/gpt-4.1-mini")
+        : null,
+    },
+    groq: {
+      configured: Boolean(env.GROQ_API_KEY),
+      configuredModel: env.GROQ_API_KEY
+        ? (env.GROQ_MODEL ?? "llama-3.3-70b-versatile")
+        : null,
+    },
+    openai: {
+      configured: Boolean(env.OPENAI_API_KEY),
+      configuredModel: env.OPENAI_API_KEY
+        ? (env.OPENAI_MODEL ?? "gpt-4.1-mini")
+        : null,
+    },
+  };
 }

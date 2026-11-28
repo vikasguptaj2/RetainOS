@@ -15,8 +15,13 @@
     "db:seed": "tsx --conditions=react-server db/seed/run.ts"
   },
   "dependencies": {
+    "@ai-sdk/google": "^4.0.128",
+    "@ai-sdk/groq": "^4.0.88",
+    "@ai-sdk/openai": "^4.0.125",
+    "@openrouter/ai-sdk-provider": "^3.1.0",
     "@supabase/ssr": "0.12.7",
     "@supabase/supabase-js": "2.119.2",
+    "ai": "^7.0.183",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "dotenv": "18.0.10",

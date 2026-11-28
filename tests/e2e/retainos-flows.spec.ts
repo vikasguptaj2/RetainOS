@@ -298,9 +298,12 @@ test.describe("RetainOS E2E Stabilization & Runtime Workflows", () => {
     await expect(page.getByText(/Evidence photo uploaded privately/i)).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.getByText("e2e-damage-check.png")).toBeVisible({
+    await expect(page.getByText("e2e-damage-check.png", { exact: true })).toBeVisible({
       timeout: 10_000,
     });
+    await expect(
+      page.getByText(/Deterministic Intake|AI Vision Inspection/i)
+    ).toBeVisible({ timeout: 10_000 });
   });
 
   test("merchant logs in and navigates operational dashboards", async ({ page }) => {

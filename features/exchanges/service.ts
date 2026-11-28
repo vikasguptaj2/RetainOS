@@ -192,9 +192,16 @@ export async function generateExchangeOffersForReturn(params: {
     imageUrl: imageMap.get(row.productId) ?? "/images/products/pulsebuds-pro.svg",
   }));
 
-  const { offers: evaluated } = await runExchangeRecommendationEngine({
+  const {
+    sessionId: aiSessionId,
+    offers: evaluated,
+    guidanceSummary,
+    executionMeta,
+  } = await runExchangeRecommendationEngine({
     merchantId: ret.merchantId,
     returnRequestId: ret.id,
+    customerId: ret.customerId,
+    customerNote: ret.customerNote,
     source: {
       returnedVariantId: retItem.variantId,
       returnedProductId: retItem.productId,
@@ -243,7 +250,15 @@ export async function generateExchangeOffersForReturn(params: {
     merchantId: ret.merchantId,
     sessionId: params.sessionId,
     senderType: "system",
-    content: `Prepared ${inserted.length} in-stock, policy-verified exchange option(s). You can accept an instant exchange or continue with a legitimate refund.`,
+    content: guidanceSummary,
+    structuredPayloadJson: {
+      aiSessionId,
+      executionMode: executionMeta.executionMode,
+      executedProvider: executionMeta.executedProvider,
+      executedModelId: executionMeta.executedModelId,
+      fallbackReasons: executionMeta.fallbackReasons,
+      offerCount: inserted.length,
+    },
   });
 
   return inserted;

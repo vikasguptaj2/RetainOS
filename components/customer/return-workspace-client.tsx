@@ -96,6 +96,31 @@ interface WorkspaceProps {
       caption: string | null;
       createdAt: string | Date;
     }>;
+    evidenceAssessments?: Array<{
+      id: string;
+      returnEvidenceId: string | null;
+      source: string;
+      reportedIssue: string;
+      observableEvidence: string;
+      evidenceQuality: string;
+      productConsistency: string;
+      uncertaintyNotes: string;
+      recommendedNextAction: string;
+      requiresManualReview: boolean;
+      createdAt: string | Date;
+    }>;
+    aiTelemetry?: Array<{
+      id: string;
+      engineName: string;
+      provider: string;
+      modelId: string;
+      status: string;
+      executionMode: string;
+      fallbackReason: string | null;
+      decisionSummary: string | null;
+      latencyMs: number | null;
+      createdAt: string | Date;
+    }>;
     history: Array<{
       id: string;
       fromStatus: string | null;
@@ -113,6 +138,7 @@ interface WorkspaceProps {
       id: string;
       senderType: string;
       content: string;
+      structuredPayloadJson?: Record<string, unknown> | null;
       createdAt: string | Date;
     }>;
     attempts: Array<{
@@ -159,6 +185,8 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
     returnRequest: ret,
     items,
     evidence,
+    evidenceAssessments = [],
+    aiTelemetry = [],
     history,
     session,
     messages,
@@ -166,6 +194,40 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
     offers,
     exchangeOrder,
   } = workspace;
+
+  const latestAssessment = evidenceAssessments[0] ?? null;
+  const latestTroubleshootMsg = [...messages]
+    .reverse()
+    .find(
+      (m) =>
+        m.structuredPayloadJson &&
+        "retrievalMode" in m.structuredPayloadJson
+    );
+  const troubleshootMeta = (latestTroubleshootMsg?.structuredPayloadJson ??
+    null) as {
+    retrievalMode?: string;
+    sourceMode?: string;
+    insufficientKnowledge?: boolean;
+    manualAssistanceNote?: string | null;
+    executionMode?: string;
+    executedProvider?: string;
+    executedModelId?: string;
+    fallbackReasons?: string[];
+  } | null;
+
+  const latestTroubleshootTelemetry = aiTelemetry.find(
+    (t) => t.engineName === "troubleshooting"
+  );
+  const latestExchangeTelemetry = aiTelemetry.find(
+    (t) => t.engineName === "exchange_negotiation"
+  );
+  const latestExchangeMsg = [...messages]
+    .reverse()
+    .find(
+      (m) =>
+        m.structuredPayloadJson &&
+        "offerCount" in m.structuredPayloadJson
+    );
 
   const [busy, setBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
@@ -354,6 +416,16 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
         </div>
       </div>
 
+      {ret.requiresManualReview ? (
+        <div className="rounded-md border border-amber-200 bg-amber-50/60 px-4 py-3 text-xs text-amber-950">
+          <p className="font-semibold">Queued for Merchant Verification</p>
+          <p className="mt-0.5 text-amber-900">
+            {ret.manualReviewReason ??
+              "This return has been flagged for merchant verification. Eligible exchange and refund options remain available below."}
+          </p>
+        </div>
+      ) : null}
+
       {/* Completed Outcomes */}
       {exchangeOrder ? (
         <Card className="border-emerald-200 bg-emerald-50/50">
@@ -493,6 +565,51 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
                   No evidence files uploaded yet.
                 </p>
               )}
+
+              {latestAssessment ? (
+                <div className="rounded-md border border-border bg-surface-muted/40 p-3.5 space-y-1.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge
+                        tone={
+                          latestAssessment.source === "ai" ? "accent" : "neutral"
+                        }
+                      >
+                        {latestAssessment.source === "ai"
+                          ? "AI Vision Inspection"
+                          : "Deterministic Intake"}
+                      </Badge>
+                      <Badge tone="neutral">
+                        quality: {latestAssessment.evidenceQuality}
+                      </Badge>
+                      <Badge
+                        tone={
+                          latestAssessment.productConsistency === "consistent"
+                            ? "success"
+                            : latestAssessment.productConsistency === "inconsistent"
+                              ? "warning"
+                              : "neutral"
+                        }
+                      >
+                        {latestAssessment.productConsistency}
+                      </Badge>
+                    </div>
+                    {latestAssessment.requiresManualReview ? (
+                      <Badge tone="warning">Manual Review Required</Badge>
+                    ) : null}
+                  </div>
+                  <p className="text-foreground">
+                    <strong>Observed:</strong> {latestAssessment.observableEvidence}
+                  </p>
+                  <p className="text-muted-foreground">
+                    <strong>Uncertainty:</strong> {latestAssessment.uncertaintyNotes}
+                  </p>
+                  <p className="text-muted-foreground">
+                    <strong>Next Step:</strong>{" "}
+                    {latestAssessment.recommendedNextAction}
+                  </p>
+                </div>
+              ) : null}
             </CardContent>
           </Card>
 
@@ -500,20 +617,61 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
           {(attempts.length > 0 || ret.status === "TROUBLESHOOTING") && (
             <Card>
               <CardHeader>
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <LifeBuoy className="h-4 w-4 text-accent" />
                     <CardTitle>Guided Product Troubleshooting</CardTitle>
                   </div>
-                  <Badge tone="accent">
-                    Attempt {session?.troubleshootingAttemptCount ?? attempts.length}/3
-                  </Badge>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {troubleshootMeta?.executionMode ? (
+                      <Badge
+                        tone={
+                          troubleshootMeta.executionMode === "ai"
+                            ? "accent"
+                            : "neutral"
+                        }
+                      >
+                        {troubleshootMeta.executionMode === "ai"
+                          ? `AI RAG · ${troubleshootMeta.executedProvider ?? ""}/${troubleshootMeta.executedModelId ?? ""}`
+                          : "Deterministic Retrieval"}
+                      </Badge>
+                    ) : latestTroubleshootTelemetry ? (
+                      <Badge
+                        tone={
+                          latestTroubleshootTelemetry.executionMode === "ai"
+                            ? "accent"
+                            : "neutral"
+                        }
+                      >
+                        {latestTroubleshootTelemetry.executionMode === "ai"
+                          ? `AI RAG · ${latestTroubleshootTelemetry.provider}/${latestTroubleshootTelemetry.modelId}`
+                          : "Deterministic Retrieval"}
+                      </Badge>
+                    ) : null}
+                    {troubleshootMeta?.retrievalMode ? (
+                      <Badge tone="neutral">
+                        {troubleshootMeta.retrievalMode}
+                      </Badge>
+                    ) : null}
+                    <Badge tone="accent">
+                      Attempt {session?.troubleshootingAttemptCount ?? attempts.length}/3
+                    </Badge>
+                  </div>
                 </div>
                 <CardDescription>
-                  Retrieved from product manuals via PostgreSQL full-text search. Optional &amp; skippable anytime.
+                  Retrieved from product manuals via Hybrid RAG (pgvector cosine + PostgreSQL FTS). Optional &amp; skippable anytime.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
+                {troubleshootMeta?.insufficientKnowledge &&
+                troubleshootMeta.manualAssistanceNote ? (
+                  <div className="rounded-md border border-amber-200 bg-amber-50/60 p-3 text-xs text-amber-950">
+                    <p className="font-semibold">Limited Documentation Coverage</p>
+                    <p className="mt-0.5 text-amber-900">
+                      {troubleshootMeta.manualAssistanceNote}
+                    </p>
+                  </div>
+                ) : null}
                 {latestAttempt ? (
                   <div className="space-y-2.5">
                     {latestAttempt.suggestedStepsJson.map((step) => (
@@ -589,12 +747,25 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
             <Card>
               <CardHeader className="flex-row items-center justify-between">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <GitCompareArrows className="h-4 w-4 text-accent" />
                     <CardTitle>Compatible Instant Exchange Options</CardTitle>
+                    {latestExchangeTelemetry ? (
+                      <Badge
+                        tone={
+                          latestExchangeTelemetry.executionMode === "ai"
+                            ? "accent"
+                            : "neutral"
+                        }
+                      >
+                        {latestExchangeTelemetry.executionMode === "ai"
+                          ? `AI Advisor · ${latestExchangeTelemetry.provider}/${latestExchangeTelemetry.modelId}`
+                          : "Deterministic Engine"}
+                      </Badge>
+                    ) : null}
                   </div>
                   <CardDescription>
-                    Real-time verified stock with transparent price differences.
+                    Real-time verified stock with transparent price differences. Explicit confirmation required.
                   </CardDescription>
                 </div>
                 {pendingOffers.length === 0 ? (
@@ -609,6 +780,11 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
                 ) : null}
               </CardHeader>
               <CardContent className="space-y-3">
+                {latestExchangeMsg?.content && pendingOffers.length > 0 ? (
+                  <div className="rounded-md border border-border bg-surface-muted/40 px-3.5 py-2.5 text-xs text-muted-foreground">
+                    {latestExchangeMsg.content}
+                  </div>
+                ) : null}
                 {pendingOffers.length === 0 ? (
                   <p className="text-xs text-muted-foreground">
                     Click &ldquo;Find Replacements&rdquo; to evaluate compatible in-stock exchange options, or request a refund below.

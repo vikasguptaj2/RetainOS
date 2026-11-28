@@ -40,9 +40,9 @@ async function MerchantAuditContent() {
       {/* AI / Deterministic Engine Telemetry */}
       <Card>
         <CardHeader>
-          <CardTitle>Engine Telemetry (`ai_sessions`)</CardTitle>
+          <CardTitle>AI Orchestration &amp; Engine Telemetry (`ai_sessions` + `ai_tool_events`)</CardTitle>
           <CardDescription>
-            Tracks provider mode (`deterministic` vs. configured LLM), latency, and decision summaries without hidden chain-of-thought.
+            Tracks execution mode (`ai` vs `deterministic`), provider/model, tool calls, latency, token usage, and fallback reasons without hidden chain-of-thought or API secrets.
           </CardDescription>
         </CardHeader>
         <CardContent className="p-0">
@@ -56,50 +56,90 @@ async function MerchantAuditContent() {
                 <thead className="border-b border-border text-muted-foreground">
                   <tr>
                     <th className="px-5 py-3 font-medium">Timestamp</th>
-                    <th className="px-5 py-3 font-medium">Engine</th>
+                    <th className="px-5 py-3 font-medium">Engine / Mode</th>
                     <th className="px-5 py-3 font-medium">Provider / Model</th>
-                    <th className="px-5 py-3 font-medium">Status</th>
-                    <th className="px-5 py-3 text-right font-medium">Latency</th>
-                    <th className="px-5 py-3 font-medium">Decision Summary</th>
+                    <th className="px-5 py-3 font-medium">Tool Calls</th>
+                    <th className="px-5 py-3 text-right font-medium">Usage / Latency</th>
+                    <th className="px-5 py-3 font-medium">Decision &amp; Fallback</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
                   {aiSessions.map((s) => (
-                    <tr key={s.id} className="hover:bg-surface-muted/40">
+                    <tr key={s.id} className="hover:bg-surface-muted/40 align-top">
                       <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
                         {new Date(s.createdAt).toLocaleString("en-US", {
                           month: "short",
                           day: "numeric",
                           hour: "2-digit",
                           minute: "2-digit",
-                        })}
+                          timeZone: "UTC",
+                        })}{" "}
+                        UTC
                       </td>
-                      <td className="px-5 py-3 font-mono font-medium text-foreground">
-                        {s.engineName}
+                      <td className="px-5 py-3 space-y-1">
+                        <div className="font-mono font-medium text-foreground">
+                          {s.engineName}
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          <Badge
+                            tone={s.executionMode === "ai" ? "accent" : "neutral"}
+                          >
+                            {s.executionMode}
+                          </Badge>
+                          <Badge
+                            tone={
+                              s.status === "completed"
+                                ? "success"
+                                : s.status === "escalated"
+                                  ? "warning"
+                                  : s.status === "failed"
+                                    ? "danger"
+                                    : "neutral"
+                            }
+                          >
+                            {s.status}
+                          </Badge>
+                        </div>
                       </td>
                       <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground">
                         {s.provider} · {s.modelId}
                       </td>
                       <td className="px-5 py-3">
-                        <Badge
-                          tone={
-                            s.status === "completed"
-                              ? "success"
-                              : s.status === "escalated"
-                                ? "warning"
-                                : s.status === "failed"
-                                  ? "danger"
-                                  : "neutral"
-                          }
-                        >
-                          {s.status}
-                        </Badge>
+                        {s.toolEvents.length === 0 ? (
+                          <span className="text-[11px] text-muted-foreground">—</span>
+                        ) : (
+                          <div className="flex flex-wrap gap-1 max-w-[220px]">
+                            {s.toolEvents.map((ev) => (
+                              <span
+                                key={ev.id}
+                                className="rounded border border-border bg-surface-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground"
+                              >
+                                {ev.toolName} ({ev.status}, {ev.durationMs}ms)
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </td>
-                      <td className="px-5 py-3 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
-                        {s.latencyMs !== null ? `${s.latencyMs} ms` : "—"}
+                      <td className="px-5 py-3 text-right font-mono text-[11px] tabular-nums text-muted-foreground whitespace-nowrap">
+                        <div>{s.latencyMs !== null ? `${s.latencyMs} ms` : "—"}</div>
+                        {s.tokenUsageJson?.totalTokens ? (
+                          <div className="text-[10px]">
+                            {s.tokenUsageJson.inputTokens ?? 0} in /{" "}
+                            {s.tokenUsageJson.outputTokens ?? 0} out
+                          </div>
+                        ) : (
+                          <div className="text-[10px]">0 tokens</div>
+                        )}
                       </td>
-                      <td className="px-5 py-3 text-muted-foreground max-w-md truncate">
-                        {s.decisionSummary ?? "—"}
+                      <td className="px-5 py-3 text-muted-foreground max-w-md space-y-1">
+                        <p className="text-foreground">
+                          {s.decisionSummary ?? "—"}
+                        </p>
+                        {s.fallbackReason && s.executionMode !== "ai" ? (
+                          <p className="text-[11px] text-muted-foreground">
+                            Fallback: {s.fallbackReason}
+                          </p>
+                        ) : null}
                       </td>
                     </tr>
                   ))}
@@ -144,7 +184,9 @@ async function MerchantAuditContent() {
                           day: "numeric",
                           hour: "2-digit",
                           minute: "2-digit",
-                        })}
+                          timeZone: "UTC",
+                        })}{" "}
+                        UTC
                       </td>
                       <td className="px-5 py-3 font-mono font-medium text-foreground">
                         {log.action}

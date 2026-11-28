@@ -6,6 +6,8 @@ import { runRootCauseIntelligenceEngine } from "@/ai/engines/root-cause";
 import {
   updateRootCauseStatus,
 } from "@/features/analytics/root-cause";
+import { indexMerchantKnowledgeChunks, type KnowledgeIndexResult } from "@/ai/retrieval/indexing";
+import { reassessReturnEvidenceWithVision } from "@/features/evidence/service";
 import {
   adjustMerchantInventoryStock,
   applyMerchantReturnDecision,
@@ -182,10 +184,10 @@ export async function createKnowledgeDocAction(payload: {
     | "return_policy";
   title: string;
   content: string;
-}): Promise<{ ok?: boolean; error?: string }> {
+}): Promise<{ ok?: boolean; indexResult?: KnowledgeIndexResult | null; error?: string }> {
   try {
     const { viewer, membership } = await requireMerchantAccess();
-    await createMerchantKnowledgeDoc({
+    const res = await createMerchantKnowledgeDoc({
       merchantId: membership.merchantId,
       actorProfileId: viewer.userId,
       productId: payload.productId,
@@ -194,11 +196,67 @@ export async function createKnowledgeDocAction(payload: {
       content: payload.content,
     });
     revalidatePath("/merchant/knowledge");
-    return { ok: true };
+    return { ok: true, indexResult: res.indexResult };
   } catch (err) {
     return {
       error:
         err instanceof Error ? err.message : "Unable to publish document.",
+    };
+  }
+}
+
+export async function reindexKnowledgeEmbeddingsAction(
+  forceReindex = false
+): Promise<{ ok?: boolean; result?: KnowledgeIndexResult; error?: string }> {
+  try {
+    const { membership } = await requireMerchantAccess();
+    const result = await indexMerchantKnowledgeChunks({
+      merchantId: membership.merchantId,
+      forceReindex,
+    });
+    revalidatePath("/merchant/knowledge");
+    return { ok: true, result };
+  } catch (err) {
+    return {
+      error:
+        err instanceof Error
+          ? err.message
+          : "Unable to re-index knowledge embeddings.",
+    };
+  }
+}
+
+export async function reassessReturnEvidenceAction(
+  returnRequestId: string
+): Promise<{
+  ok?: boolean;
+  sourceMode?: string;
+  provider?: string;
+  modelId?: string;
+  error?: string;
+}> {
+  try {
+    const { viewer, membership } = await requireMerchantAccess();
+    const res = await reassessReturnEvidenceWithVision({
+      merchantId: membership.merchantId,
+      actorProfileId: viewer.userId,
+      returnRequestId,
+    });
+    revalidatePath(`/merchant/returns/${returnRequestId}`);
+    revalidatePath(`/returns/${returnRequestId}`);
+    revalidatePath("/merchant/audit");
+    return {
+      ok: true,
+      sourceMode: res.assessment.sourceMode,
+      provider: res.executionMeta.executedProvider,
+      modelId: res.executionMeta.executedModelId,
+    };
+  } catch (err) {
+    return {
+      error:
+        err instanceof Error
+          ? err.message
+          : "Unable to reassess return evidence.",
     };
   }
 }

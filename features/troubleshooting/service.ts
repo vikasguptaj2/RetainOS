@@ -40,13 +40,32 @@ export async function generateTroubleshootingAttempt(params: {
   steps: TroubleshootingStep[];
   knowledgeDocumentId: string | null;
 }> {
-  const { output } = await runTroubleshootingEngine({
-    merchantId: params.merchantId,
-    returnRequestId: params.returnRequestId,
-    productId: params.productId,
-    queryText: params.queryText,
-    attemptNumber: params.attemptNumber,
-  });
+  const priorAttempts = await db
+    .select({
+      attemptNumber: troubleshootingAttempts.attemptNumber,
+      suggestedStepsJson: troubleshootingAttempts.suggestedStepsJson,
+      customerFeedback: troubleshootingAttempts.customerFeedback,
+    })
+    .from(troubleshootingAttempts)
+    .where(eq(troubleshootingAttempts.sessionId, params.sessionId))
+    .orderBy(asc(troubleshootingAttempts.attemptNumber));
+
+  const { sessionId: aiSessionId, output, executionMeta } =
+    await runTroubleshootingEngine({
+      merchantId: params.merchantId,
+      returnRequestId: params.returnRequestId,
+      productId: params.productId,
+      queryText: params.queryText,
+      attemptNumber: params.attemptNumber,
+      previousAttempts: priorAttempts.map((a) => ({
+        attemptNumber: a.attemptNumber,
+        steps: a.suggestedStepsJson.map((s) => ({
+          title: s.title,
+          instruction: s.instruction,
+        })),
+        customerFeedback: a.customerFeedback,
+      })),
+    });
 
   const steps: TroubleshootingStep[] = output.steps;
   const primaryDocId: string | null = output.primaryDocumentId;
@@ -101,16 +120,28 @@ export async function generateTroubleshootingAttempt(params: {
     const sourceLabel = output.primaryDocumentTitle
       ? ` from "${output.primaryDocumentTitle}"`
       : "";
+    const manualBanner =
+      output.insufficientKnowledge && output.manualAssistanceNote
+        ? ` ${output.manualAssistanceNote}`
+        : "";
     await tx.insert(resolutionMessages).values({
       merchantId: params.merchantId,
       sessionId: params.sessionId,
       senderType: "system",
-      content: `Prepared ${steps.length} guided troubleshooting check(s)${sourceLabel} (Attempt ${params.attemptNumber}/3).`,
+      content: `Prepared ${steps.length} guided troubleshooting check(s)${sourceLabel} (Attempt ${params.attemptNumber}/3).${manualBanner}`,
       structuredPayloadJson: {
         attemptNumber: params.attemptNumber,
         retrievalMode: output.retrievalMode,
+        sourceMode: output.sourceMode,
+        insufficientKnowledge: output.insufficientKnowledge,
+        manualAssistanceNote: output.manualAssistanceNote ?? null,
         primaryDocumentId: primaryDocId,
         primaryDocumentTitle: output.primaryDocumentTitle,
+        aiSessionId,
+        executionMode: executionMeta.executionMode,
+        executedProvider: executionMeta.executedProvider,
+        executedModelId: executionMeta.executedModelId,
+        fallbackReasons: executionMeta.fallbackReasons,
         steps,
       },
     });

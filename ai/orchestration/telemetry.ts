@@ -13,6 +13,7 @@ export interface AISessionHandle {
   executionMode: AIExecutionMode;
   executedProvider: string;
   executedModelId: string;
+  inputSummaryJson: Record<string, unknown>;
 }
 
 export async function startAISession(params: {
@@ -36,6 +37,17 @@ export async function startAISession(params: {
       ? params.executedModelId
       : `${params.executionMode}-v1`;
 
+  const inputSummaryJson: Record<string, unknown> = {
+    ...params.inputSummaryJson,
+    executionMode: params.executionMode,
+    configuredPrimaryProvider:
+      params.configuredRoute?.selectedProvider ?? null,
+    configuredModelId: params.configuredRoute?.selectedModelId ?? null,
+    configuredRouteMode: params.configuredRoute?.mode ?? null,
+    fallbackReason:
+      params.fallbackReason ?? params.configuredRoute?.reason ?? null,
+  };
+
   const [row] = await db
     .insert(aiSessions)
     .values({
@@ -45,16 +57,7 @@ export async function startAISession(params: {
       provider: persistedProvider,
       modelId: persistedModelId,
       status: "active",
-      inputSummaryJson: {
-        ...params.inputSummaryJson,
-        executionMode: params.executionMode,
-        configuredPrimaryProvider:
-          params.configuredRoute?.selectedProvider ?? null,
-        configuredModelId: params.configuredRoute?.selectedModelId ?? null,
-        configuredRouteMode: params.configuredRoute?.mode ?? null,
-        fallbackReason:
-          params.fallbackReason ?? params.configuredRoute?.reason ?? null,
-      },
+      inputSummaryJson,
     })
     .returning({ id: aiSessions.id });
 
@@ -65,6 +68,42 @@ export async function startAISession(params: {
     executionMode: params.executionMode,
     executedProvider: persistedProvider,
     executedModelId: persistedModelId,
+    inputSummaryJson,
+  };
+}
+
+/**
+ * Updates session attribution in-place once runtime execution resolves which
+ * provider/model actually ran (or whether runtime fallback dropped to deterministic).
+ */
+export function syncAISessionExecution(
+  session: AISessionHandle,
+  update: {
+    executionMode: AIExecutionMode;
+    executedProvider: string;
+    executedModelId: string;
+    fallbackReasons?: string[];
+  }
+): void {
+  session.executionMode = update.executionMode;
+  session.executedProvider =
+    update.executionMode === "ai"
+      ? update.executedProvider
+      : update.executionMode;
+  session.executedModelId =
+    update.executionMode === "ai"
+      ? update.executedModelId
+      : `${update.executionMode}-v1`;
+
+  const reasons = (update.fallbackReasons ?? []).filter(Boolean);
+  session.inputSummaryJson = {
+    ...session.inputSummaryJson,
+    executionMode: session.executionMode,
+    fallbackReason:
+      reasons.length > 0
+        ? reasons.join(" | ")
+        : session.inputSummaryJson.fallbackReason ?? null,
+    fallbackReasons: reasons,
   };
 }
 
@@ -94,17 +133,39 @@ export async function completeAISession(params: {
   status: "completed" | "failed" | "escalated";
   decisionSummary: string;
   errorMessage?: string;
+  executionMode?: AIExecutionMode;
+  executedProvider?: string;
+  executedModelId?: string;
+  fallbackReasons?: string[];
   tokenUsageJson?: {
     inputTokens?: number;
     outputTokens?: number;
     totalTokens?: number;
-  };
+  } | null;
 }) {
+  if (
+    params.executionMode !== undefined &&
+    params.executedProvider !== undefined &&
+    params.executedModelId !== undefined
+  ) {
+    syncAISessionExecution(params.session, {
+      executionMode: params.executionMode,
+      executedProvider: params.executedProvider,
+      executedModelId: params.executedModelId,
+      fallbackReasons: params.fallbackReasons,
+    });
+  } else if (params.fallbackReasons && params.fallbackReasons.length > 0) {
+    sessionFallbackUpdate(params.session, params.fallbackReasons);
+  }
+
   const latencyMs = Math.max(0, Date.now() - params.session.startedAtMs);
   await db
     .update(aiSessions)
     .set({
+      provider: params.session.executedProvider,
+      modelId: params.session.executedModelId,
       status: params.status,
+      inputSummaryJson: params.session.inputSummaryJson,
       decisionSummary: params.decisionSummary,
       latencyMs,
       // Token usage is only recorded when an actual AI model execution returns usage metrics
@@ -116,4 +177,17 @@ export async function completeAISession(params: {
       completedAt: new Date(),
     })
     .where(eq(aiSessions.id, params.session.sessionId));
+}
+
+function sessionFallbackUpdate(
+  session: AISessionHandle,
+  fallbackReasons: string[]
+): void {
+  const reasons = fallbackReasons.filter(Boolean);
+  if (reasons.length === 0) return;
+  session.inputSummaryJson = {
+    ...session.inputSummaryJson,
+    fallbackReason: reasons.join(" | "),
+    fallbackReasons: reasons,
+  };
 }

@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { useRouter } from "next/navigation";
-import { BookPlus } from "lucide-react";
+import { BookPlus, DatabaseZap } from "lucide-react";
 import { FormBanner } from "@/components/shared/state-blocks";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -14,7 +14,11 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/input";
-import { createKnowledgeDocAction } from "@/features/merchants/actions";
+import {
+  createKnowledgeDocAction,
+  reindexKnowledgeEmbeddingsAction,
+} from "@/features/merchants/actions";
+import type { MerchantKnowledgeIndexStats } from "@/ai/retrieval/indexing";
 
 export interface KnowledgeDocRow {
   id: string;
@@ -31,12 +35,15 @@ export interface KnowledgeDocRow {
 export function KnowledgeEditorClient({
   documents,
   products,
+  indexStats,
 }: {
   documents: KnowledgeDocRow[];
   products: Array<{ id: string; name: string }>;
+  indexStats?: MerchantKnowledgeIndexStats;
 }) {
   const router = useRouter();
   const [isPending, startTransition] = React.useTransition();
+  const [isIndexing, startIndexTransition] = React.useTransition();
   const [banner, setBanner] = React.useState<{
     tone: "success" | "error";
     text: string;
@@ -54,6 +61,38 @@ export function KnowledgeEditorClient({
   >("troubleshooting");
   const [content, setContent] = React.useState("");
 
+  function handleReindex(forceReindex = false) {
+    setBanner(null);
+    startIndexTransition(async () => {
+      const res = await reindexKnowledgeEmbeddingsAction(forceReindex);
+      if (res.error) {
+        setBanner({ tone: "error", text: res.error });
+        return;
+      }
+      const r = res.result;
+      if (!r) return;
+      if (r.status === "skipped_no_credentials") {
+        setBanner({
+          tone: "error",
+          text:
+            r.fallbackReasons[0] ??
+            "Embedding API credentials are not configured; PostgreSQL full-text keyword search remains active.",
+        });
+      } else if (r.status === "failed_fallback") {
+        setBanner({
+          tone: "error",
+          text: `Embedding indexing fell back to keyword FTS: ${r.fallbackReasons[0] ?? "Provider unavailable."}`,
+        });
+      } else {
+        setBanner({
+          tone: "success",
+          text: `Hybrid RAG vector index synced (${r.indexedCount} chunk(s) embedded, ${r.skippedCount} unchanged${r.embeddingModel ? `, model ${r.embeddingModel}` : ""}).`,
+        });
+        router.refresh();
+      }
+    });
+  }
+
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setBanner(null);
@@ -69,9 +108,13 @@ export function KnowledgeEditorClient({
       if (res.error) {
         setBanner({ tone: "error", text: res.error });
       } else {
+        const vecNote =
+          res.indexResult?.status === "indexed"
+            ? ` and generated ${res.indexResult.indexedCount} pgvector embedding(s)`
+            : " (pgvector embeddings skipped without active credentials; FTS index active)";
         setBanner({
           tone: "success",
-          text: `Published "${title}" and chunked into PostgreSQL full-text search indexes.`,
+          text: `Published "${title}"${vecNote}.`,
         });
         setTitle("");
         setContent("");
@@ -82,13 +125,42 @@ export function KnowledgeEditorClient({
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight text-foreground">
-          Product Knowledge Base (RAG Index)
-        </h1>
-        <p className="text-xs text-muted-foreground">
-          Documents published here are automatically split into paragraph chunks and indexed with PostgreSQL weighted tsvector triggers for grounded customer troubleshooting.
-        </p>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
+            Product Knowledge Base (Hybrid RAG Index)
+          </h1>
+          <p className="text-xs text-muted-foreground">
+            Documents published here are chunked for PostgreSQL weighted tsvector FTS and 1536d pgvector cosine search (combined via RRF).
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {indexStats ? (
+            <Badge
+              tone={
+                indexStats.totalChunks > 0 && indexStats.unembeddedChunks === 0
+                  ? "success"
+                  : "neutral"
+              }
+            >
+              Vectors: {indexStats.embeddedChunks}/{indexStats.totalChunks} chunks
+              {indexStats.modelsInUse.length > 0
+                ? ` (${indexStats.modelsInUse[0]})`
+                : ""}
+            </Badge>
+          ) : null}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={isIndexing || isPending}
+            onClick={() => handleReindex(false)}
+          >
+            <DatabaseZap className="h-3.5 w-3.5 text-accent" />
+            {isIndexing ? "Indexing Vectors..." : "Sync Embeddings"}
+          </Button>
+        </div>
       </div>
 
       {banner ? <FormBanner tone={banner.tone} message={banner.text} /> : null}

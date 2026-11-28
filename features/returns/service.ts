@@ -3,7 +3,9 @@ import crypto from "node:crypto";
 import { and, asc, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
+  aiSessions,
   auditLogs,
+  evidenceAssessments,
   exchangeOffers,
   exchangeOrderItems,
   exchangeOrders,
@@ -447,6 +449,8 @@ export async function getCustomerReturnWorkspace(
   const [
     items,
     evidence,
+    assessments,
+    aiTelemetryRows,
     history,
     sessionRows,
     attempts,
@@ -490,6 +494,40 @@ export async function getCustomerReturnWorkspace(
         )
       )
       .orderBy(desc(returnEvidence.createdAt)),
+    db
+      .select({
+        id: evidenceAssessments.id,
+        returnEvidenceId: evidenceAssessments.returnEvidenceId,
+        source: evidenceAssessments.source,
+        reportedIssue: evidenceAssessments.reportedIssue,
+        observableEvidence: evidenceAssessments.observableEvidence,
+        evidenceQuality: evidenceAssessments.evidenceQuality,
+        productConsistency: evidenceAssessments.productConsistency,
+        uncertaintyNotes: evidenceAssessments.uncertaintyNotes,
+        recommendedNextAction: evidenceAssessments.recommendedNextAction,
+        requiresManualReview: evidenceAssessments.requiresManualReview,
+        createdAt: evidenceAssessments.createdAt,
+      })
+      .from(evidenceAssessments)
+      .where(eq(evidenceAssessments.returnRequestId, ret.id))
+      .orderBy(desc(evidenceAssessments.createdAt))
+      .limit(10),
+    db
+      .select({
+        id: aiSessions.id,
+        engineName: aiSessions.engineName,
+        provider: aiSessions.provider,
+        modelId: aiSessions.modelId,
+        status: aiSessions.status,
+        inputSummaryJson: aiSessions.inputSummaryJson,
+        decisionSummary: aiSessions.decisionSummary,
+        latencyMs: aiSessions.latencyMs,
+        createdAt: aiSessions.createdAt,
+      })
+      .from(aiSessions)
+      .where(eq(aiSessions.returnRequestId, ret.id))
+      .orderBy(desc(aiSessions.createdAt))
+      .limit(12),
     db
       .select({
         id: returnStatusHistory.id,
@@ -566,6 +604,7 @@ export async function getCustomerReturnWorkspace(
           id: resolutionMessages.id,
           senderType: resolutionMessages.senderType,
           content: resolutionMessages.content,
+          structuredPayloadJson: resolutionMessages.structuredPayloadJson,
           createdAt: resolutionMessages.createdAt,
         })
         .from(resolutionMessages)
@@ -612,6 +651,27 @@ export async function getCustomerReturnWorkspace(
     returnRequest: ret,
     items,
     evidence,
+    evidenceAssessments: assessments,
+    aiTelemetry: aiTelemetryRows.map((row) => ({
+      id: row.id,
+      engineName: row.engineName,
+      provider: row.provider,
+      modelId: row.modelId,
+      status: row.status,
+      executionMode:
+        typeof row.inputSummaryJson?.executionMode === "string"
+          ? row.inputSummaryJson.executionMode
+          : row.provider === "deterministic"
+            ? "deterministic"
+            : "ai",
+      fallbackReason:
+        typeof row.inputSummaryJson?.fallbackReason === "string"
+          ? row.inputSummaryJson.fallbackReason
+          : null,
+      decisionSummary: row.decisionSummary,
+      latencyMs: row.latencyMs,
+      createdAt: row.createdAt,
+    })),
     history,
     session,
     messages,
@@ -620,8 +680,6 @@ export async function getCustomerReturnWorkspace(
       ...o,
       imageUrl: imgMap.get(o.productId) ?? "/images/products/pulsebuds-pro.svg",
     })),
-    exchangeOrder: exchangeOrder
-      ? { ...exchangeOrder, items: exchangeItems }
-      : null,
+    exchangeOrder: exchangeOrder ? { ...exchangeOrder, items: exchangeItems } : null,
   };
 }

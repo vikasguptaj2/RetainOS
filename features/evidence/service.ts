@@ -145,7 +145,7 @@ export async function uploadReturnEvidenceFile(params: {
     );
   }
 
-  // Compensating cleanup guarantees no orphaned blob remains if assessment or DB transaction fails
+  // Preserve uploaded storage blob if AI assessment hits fallback, and roll back storage only if DB persistence itself fails
   try {
     const cleanFileName = params.fileName.slice(0, 120);
     const cleanCaption = params.caption?.trim() || null;
@@ -169,6 +169,7 @@ export async function uploadReturnEvidenceFile(params: {
             fileSizeBytes: params.bytes.byteLength,
             sha256Prefix: sha256Checksum.slice(0, 12),
             caption: cleanCaption,
+            bytes: params.bytes,
           },
         ],
       });
@@ -521,4 +522,144 @@ export async function listEvidenceForReturn(returnRequestId: string) {
       )
     )
     .orderBy(desc(returnEvidence.createdAt));
+}
+
+/**
+ * Re-runs multimodal Vision evidence assessment for an existing return using
+ * authorized bytes downloaded securely from private Supabase Storage.
+ */
+export async function reassessReturnEvidenceWithVision(params: {
+  merchantId: string;
+  actorProfileId: string;
+  returnRequestId: string;
+}) {
+  const [ret] = await db
+    .select()
+    .from(returnRequests)
+    .where(
+      and(
+        eq(returnRequests.id, params.returnRequestId),
+        eq(returnRequests.merchantId, params.merchantId)
+      )
+    )
+    .limit(1);
+
+  if (!ret) {
+    throw new AppError("NOT_FOUND", "Return request not found for merchant.");
+  }
+
+  const [policySettings, itemRows, uploadedRows] = await Promise.all([
+    db
+      .select({ highValueCents: merchantSettings.autoEscalateHighValueCents })
+      .from(merchantSettings)
+      .where(eq(merchantSettings.merchantId, ret.merchantId))
+      .limit(1),
+    db
+      .select({
+        productName: products.name,
+        variantTitle: productVariants.title,
+        sku: productVariants.sku,
+        unitPriceCents: returnItems.unitPriceCents,
+        quantity: returnItems.quantity,
+      })
+      .from(returnItems)
+      .innerJoin(productVariants, eq(returnItems.variantId, productVariants.id))
+      .innerJoin(products, eq(productVariants.productId, products.id))
+      .where(eq(returnItems.returnRequestId, ret.id)),
+    db
+      .select()
+      .from(returnEvidence)
+      .where(
+        and(
+          eq(returnEvidence.returnRequestId, ret.id),
+          isNull(returnEvidence.deletedAt)
+        )
+      )
+      .orderBy(desc(returnEvidence.createdAt))
+      .limit(4),
+  ]);
+
+  if (uploadedRows.length === 0) {
+    throw new AppError(
+      "VALIDATION_ERROR",
+      "No uploaded evidence files are available on this return to inspect."
+    );
+  }
+
+  const returnValueCents = itemRows.reduce(
+    (sum, i) => sum + i.unitPriceCents * i.quantity,
+    0
+  );
+  const productLabel =
+    itemRows.length > 0
+      ? itemRows.map((i) => `${i.productName} (${i.variantTitle})`).join(", ")
+      : "Returned item";
+
+  const hydratedFiles = await Promise.all(
+    uploadedRows.map(async (ev) => {
+      const downloaded = await getAuthorizedEvidenceBytes({
+        merchantId: ret.merchantId,
+        returnRequestId: ret.id,
+        evidenceId: ev.id,
+      });
+      return {
+        id: ev.id,
+        fileName: ev.fileName,
+        mimeType: downloaded.mimeType,
+        fileSizeBytes: ev.fileSizeBytes,
+        sha256Prefix: ev.sha256Checksum?.slice(0, 12),
+        caption: ev.caption,
+        bytes: downloaded.bytes,
+      };
+    })
+  );
+
+  const { sessionId: aiSessionId, result, executionMeta } =
+    await runEvidenceAssessmentEngine({
+      merchantId: ret.merchantId,
+      returnRequestId: ret.id,
+      productLabel,
+      skuList: itemRows.map((i) => i.sku),
+      reportedReason: ret.primaryReason,
+      customerNote: ret.customerNote ?? ret.primaryReason,
+      returnValueCents,
+      highValueEscalationThresholdCents: policySettings[0]?.highValueCents ?? 25000,
+      evidenceFiles: hydratedFiles,
+    });
+
+  await db.insert(evidenceAssessments).values({
+    merchantId: ret.merchantId,
+    returnRequestId: ret.id,
+    returnEvidenceId: uploadedRows[0].id,
+    aiSessionId,
+    source: result.sourceMode === "ai_vision" ? "ai" : "deterministic",
+    reportedIssue: result.reportedIssue,
+    observableEvidence: result.observableEvidence,
+    evidenceQuality: result.evidenceQuality,
+    productConsistency: result.productConsistency,
+    uncertaintyNotes: result.uncertaintyNotes,
+    recommendedNextAction: result.recommendedNextAction,
+    requiresManualReview: result.requiresManualReview,
+    reviewerProfileId: params.actorProfileId,
+    reviewedAt: new Date(),
+  });
+
+  await db.insert(auditLogs).values({
+    merchantId: ret.merchantId,
+    actorProfileId: params.actorProfileId,
+    actorRole: "merchant",
+    action: "evidence.reassessed",
+    entityType: "return_request",
+    entityId: ret.id,
+    metadataJson: {
+      aiSessionId,
+      sourceMode: result.sourceMode,
+      provider: executionMeta.executedProvider,
+      modelId: executionMeta.executedModelId,
+      evidenceQuality: result.evidenceQuality,
+      requiresManualReview: result.requiresManualReview,
+    },
+  });
+
+  return { assessment: result, executionMeta };
 }

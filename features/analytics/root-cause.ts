@@ -8,61 +8,125 @@ import {
   products,
   productVariants,
   returnItems,
+  returnRequests,
   rootCauseFindings,
 } from "@/db/schema";
 import type { ReturnReason } from "@/features/returns/state-machine";
 import { AppError } from "@/lib/utils/errors";
 
+export interface ComputedRootCauseCandidate {
+  merchantId: string;
+  productId: string;
+  variantId: string;
+  productName: string;
+  sku: string;
+  dominantReason: ReturnReason;
+  severity: "low" | "medium" | "high";
+  returnCount: number;
+  orderCount: number;
+  returnRateBps: number;
+  reviewSignalsCount: number;
+  uniqueTags: string[];
+  reviewExcerpts: string[];
+  returnNotes: string[];
+  deterministicSummary: string;
+  deterministicRecommendation: string;
+}
+
+export interface RootCauseAISynthesisOverride {
+  sku: string;
+  dominantReason: ReturnReason;
+  themeTitle: string;
+  hypothesisSummary: string;
+  complaintThemes: string[];
+  supportingEvidence: string[];
+  actionableRecommendation: string;
+  provider: string;
+  modelId: string;
+}
+
 /**
- * Computes deterministic SKU-level root cause intelligence from return_items,
- * order_items, and product_reviews. Distinguishes computed database findings
- * from optional future AI explanations.
+ * Computes authoritative SQL statistics for recurring high-return SKUs without
+ * invoking any LLM. Always keeps counts, rates, and severities exact.
  */
-export async function recomputeMerchantRootCauseFindings(
-  merchantId: string,
-  actorProfileId?: string
-) {
-  const [orderedRows, returnedRows, reviewRows] = await Promise.all([
-    db
-      .select({
-        variantId: productVariants.id,
-        productId: products.id,
-        productName: products.name,
-        sku: productVariants.sku,
-        orderCount: sql<number>`coalesce(sum(${orderItems.quantity}), 0)::int`,
-      })
-      .from(orderItems)
-      .innerJoin(productVariants, eq(orderItems.variantId, productVariants.id))
-      .innerJoin(products, eq(orderItems.productId, products.id))
-      .where(eq(orderItems.merchantId, merchantId))
-      .groupBy(productVariants.id, products.id, products.name, productVariants.sku),
-    db
-      .select({
-        variantId: productVariants.id,
-        productId: products.id,
-        sku: productVariants.sku,
-        reason: returnItems.reason,
-        returnCount: sql<number>`coalesce(sum(${returnItems.quantity}), 0)::int`,
-      })
-      .from(returnItems)
-      .innerJoin(productVariants, eq(returnItems.variantId, productVariants.id))
-      .innerJoin(products, eq(productVariants.productId, products.id))
-      .where(eq(returnItems.merchantId, merchantId))
-      .groupBy(
-        productVariants.id,
-        products.id,
-        productVariants.sku,
-        returnItems.reason
-      ),
-    db
-      .select({
-        productId: productReviews.productId,
-        rating: productReviews.rating,
-        sentimentTagsJson: productReviews.sentimentTagsJson,
-      })
-      .from(productReviews)
-      .where(eq(productReviews.merchantId, merchantId)),
-  ]);
+export async function computeMerchantRootCauseCandidates(
+  merchantId: string
+): Promise<ComputedRootCauseCandidate[]> {
+  const [orderedRows, returnedRows, reviewRows, returnNoteRows] =
+    await Promise.all([
+      db
+        .select({
+          variantId: productVariants.id,
+          productId: products.id,
+          productName: products.name,
+          sku: productVariants.sku,
+          orderCount: sql<number>`coalesce(sum(${orderItems.quantity}), 0)::int`,
+        })
+        .from(orderItems)
+        .innerJoin(
+          productVariants,
+          eq(orderItems.variantId, productVariants.id)
+        )
+        .innerJoin(products, eq(orderItems.productId, products.id))
+        .where(eq(orderItems.merchantId, merchantId))
+        .groupBy(
+          productVariants.id,
+          products.id,
+          products.name,
+          productVariants.sku
+        ),
+      db
+        .select({
+          variantId: productVariants.id,
+          productId: products.id,
+          sku: productVariants.sku,
+          reason: returnItems.reason,
+          returnCount: sql<number>`coalesce(sum(${returnItems.quantity}), 0)::int`,
+        })
+        .from(returnItems)
+        .innerJoin(
+          productVariants,
+          eq(returnItems.variantId, productVariants.id)
+        )
+        .innerJoin(products, eq(productVariants.productId, products.id))
+        .where(eq(returnItems.merchantId, merchantId))
+        .groupBy(
+          productVariants.id,
+          products.id,
+          productVariants.sku,
+          returnItems.reason
+        ),
+      db
+        .select({
+          productId: productReviews.productId,
+          rating: productReviews.rating,
+          title: productReviews.title,
+          body: productReviews.body,
+          sentimentTagsJson: productReviews.sentimentTagsJson,
+        })
+        .from(productReviews)
+        .where(eq(productReviews.merchantId, merchantId))
+        .orderBy(desc(productReviews.createdAt)),
+      db
+        .select({
+          sku: productVariants.sku,
+          reason: returnItems.reason,
+          customerNote: returnRequests.customerNote,
+          conditionNote: returnItems.conditionNote,
+        })
+        .from(returnItems)
+        .innerJoin(
+          returnRequests,
+          eq(returnItems.returnRequestId, returnRequests.id)
+        )
+        .innerJoin(
+          productVariants,
+          eq(returnItems.variantId, productVariants.id)
+        )
+        .where(eq(returnItems.merchantId, merchantId))
+        .orderBy(desc(returnItems.createdAt))
+        .limit(80),
+    ]);
 
   const orderedBySku = new Map(
     orderedRows.map((r) => [
@@ -77,15 +141,39 @@ export async function recomputeMerchantRootCauseFindings(
   );
 
   const reviewSignalsByProduct = new Map<string, string[]>();
+  const reviewExcerptsByProduct = new Map<string, string[]>();
   for (const rev of reviewRows) {
-    if (rev.rating <= 4 && rev.sentimentTagsJson.length > 0) {
-      const curr = reviewSignalsByProduct.get(rev.productId) ?? [];
-      curr.push(...rev.sentimentTagsJson);
-      reviewSignalsByProduct.set(rev.productId, curr);
+    if (rev.rating <= 4) {
+      if (rev.sentimentTagsJson.length > 0) {
+        const curr = reviewSignalsByProduct.get(rev.productId) ?? [];
+        curr.push(...rev.sentimentTagsJson);
+        reviewSignalsByProduct.set(rev.productId, curr);
+      }
+      const excerpts = reviewExcerptsByProduct.get(rev.productId) ?? [];
+      if (excerpts.length < 4) {
+        excerpts.push(
+          `[${rev.rating}/5] ${rev.title}: ${rev.body.slice(0, 180)}`
+        );
+        reviewExcerptsByProduct.set(rev.productId, excerpts);
+      }
     }
   }
 
-  let upsertedCount = 0;
+  const notesBySkuReason = new Map<string, string[]>();
+  for (const noteRow of returnNoteRows) {
+    const key = `${noteRow.sku}::${noteRow.reason}`;
+    const list = notesBySkuReason.get(key) ?? [];
+    const combined = [noteRow.customerNote, noteRow.conditionNote]
+      .filter(Boolean)
+      .join(" / ")
+      .trim();
+    if (combined && list.length < 5) {
+      list.push(combined.slice(0, 200));
+      notesBySkuReason.set(key, list);
+    }
+  }
+
+  const results: ComputedRootCauseCandidate[] = [];
 
   for (const ret of returnedRows) {
     const returnCount = Number(ret.returnCount);
@@ -96,8 +184,8 @@ export async function recomputeMerchantRootCauseFindings(
     // Flag any SKU with >= 2 returns OR >= 20% return rate
     if (returnCount < 2 && returnRateBps < 2000) continue;
 
-    const signals = reviewSignalsByProduct.get(ret.productId) ?? [];
-    const severity =
+    const rawSignals = reviewSignalsByProduct.get(ret.productId) ?? [];
+    const severity: "low" | "medium" | "high" =
       returnRateBps >= 5000 || returnCount >= 4
         ? "high"
         : returnRateBps >= 2500
@@ -106,11 +194,11 @@ export async function recomputeMerchantRootCauseFindings(
 
     const productName = orderedInfo?.productName ?? ret.sku;
     const reasonLabel = ret.reason.replaceAll("_", " ");
-    const summary = `${productName} (${ret.sku}) shows ${returnCount} return(s) across ${orderCount} ordered unit(s) (${(
+    const deterministicSummary = `${productName} (${ret.sku}) shows ${returnCount} return(s) across ${orderCount} ordered unit(s) (${(
       returnRateBps / 100
     ).toFixed(1)}%) citing "${reasonLabel}".`;
 
-    const recommendedAction =
+    const deterministicRecommendation =
       ret.reason === "compatibility"
         ? "Surface compatibility badge on PDP and prioritize higher-spec exchange candidate."
         : ret.reason === "not_working" || ret.reason === "defective"
@@ -119,26 +207,96 @@ export async function recomputeMerchantRootCauseFindings(
             ? "Clarify sizing guide on storefront and enable zero-fee variant size swaps."
             : "Review incoming return evidence photos and inspect supplier batch quality.";
 
+    results.push({
+      merchantId,
+      productId: ret.productId,
+      variantId: ret.variantId,
+      productName,
+      sku: ret.sku,
+      dominantReason: ret.reason as ReturnReason,
+      severity,
+      returnCount,
+      orderCount,
+      returnRateBps,
+      reviewSignalsCount: rawSignals.length,
+      uniqueTags: [...new Set(rawSignals)],
+      reviewExcerpts: reviewExcerptsByProduct.get(ret.productId) ?? [],
+      returnNotes:
+        notesBySkuReason.get(`${ret.sku}::${ret.reason}`) ?? [],
+      deterministicSummary,
+      deterministicRecommendation,
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Persists SQL-calculated root cause findings alongside optional verified AI
+ * hypothesis synthesis while strictly preserving database numeric facts.
+ */
+export async function persistMerchantRootCauseFindings(params: {
+  merchantId: string;
+  candidates: ComputedRootCauseCandidate[];
+  aiSyntheses?: Map<string, RootCauseAISynthesisOverride>;
+  actorProfileId?: string;
+}): Promise<number> {
+  let upsertedCount = 0;
+  const computedAt = new Date().toISOString();
+
+  for (const item of params.candidates) {
+    const key = `${item.sku}::${item.dominantReason}`;
+    const aiOverlay = params.aiSyntheses?.get(key) ?? null;
+
+    const sourceMode = aiOverlay ? "ai" : "deterministic";
+    const summary = aiOverlay
+      ? aiOverlay.hypothesisSummary
+      : item.deterministicSummary;
+    const recommendedAction = aiOverlay
+      ? aiOverlay.actionableRecommendation
+      : item.deterministicRecommendation;
+
+    const evidenceDigestJson: Record<string, unknown> = {
+      signals: item.uniqueTags,
+      computedAt,
+      statisticalFacts: {
+        returnCount: item.returnCount,
+        orderCount: item.orderCount,
+        returnRateBps: item.returnRateBps,
+        returnRatePercent: Number((item.returnRateBps / 100).toFixed(1)),
+        reviewSignalsCount: item.reviewSignalsCount,
+        computedSeverity: item.severity,
+        signals: item.uniqueTags,
+      },
+      aiHypothesis: aiOverlay
+        ? {
+            themeTitle: aiOverlay.themeTitle,
+            complaintThemes: aiOverlay.complaintThemes,
+            supportingEvidence: aiOverlay.supportingEvidence,
+            actionableRecommendation: aiOverlay.actionableRecommendation,
+            provider: aiOverlay.provider,
+            modelId: aiOverlay.modelId,
+          }
+        : null,
+    };
+
     await db
       .insert(rootCauseFindings)
       .values({
-        merchantId,
-        productId: ret.productId,
-        variantId: ret.variantId,
-        sku: ret.sku,
-        dominantReason: ret.reason as ReturnReason,
-        severity,
+        merchantId: params.merchantId,
+        productId: item.productId,
+        variantId: item.variantId,
+        sku: item.sku,
+        dominantReason: item.dominantReason,
+        severity: item.severity,
         status: "open",
-        returnCount,
-        orderCount,
-        returnRateBps,
-        reviewSignalsCount: signals.length,
-        sourceMode: "deterministic",
+        returnCount: item.returnCount,
+        orderCount: item.orderCount,
+        returnRateBps: item.returnRateBps,
+        reviewSignalsCount: item.reviewSignalsCount,
+        sourceMode,
         summary,
-        evidenceDigestJson: {
-          signals: [...new Set(signals)],
-          computedAt: new Date().toISOString(),
-        },
+        evidenceDigestJson,
         recommendedAction,
       })
       .onConflictDoUpdate({
@@ -148,12 +306,14 @@ export async function recomputeMerchantRootCauseFindings(
           rootCauseFindings.dominantReason,
         ],
         set: {
-          severity,
-          returnCount,
-          orderCount,
-          returnRateBps,
-          reviewSignalsCount: signals.length,
+          severity: item.severity,
+          returnCount: item.returnCount,
+          orderCount: item.orderCount,
+          returnRateBps: item.returnRateBps,
+          reviewSignalsCount: item.reviewSignalsCount,
+          sourceMode,
           summary,
+          evidenceDigestJson,
           recommendedAction,
           updatedAt: new Date(),
         },
@@ -162,19 +322,37 @@ export async function recomputeMerchantRootCauseFindings(
     upsertedCount += 1;
   }
 
-  if (actorProfileId) {
+  if (params.actorProfileId) {
     await db.insert(auditLogs).values({
-      merchantId,
-      actorProfileId,
+      merchantId: params.merchantId,
+      actorProfileId: params.actorProfileId,
       actorRole: "merchant",
       action: "root_cause.recomputed",
       entityType: "merchant",
-      entityId: merchantId,
-      metadataJson: { upsertedCount },
+      entityId: params.merchantId,
+      metadataJson: {
+        upsertedCount,
+        aiSynthesizedCount: params.aiSyntheses?.size ?? 0,
+      },
     });
   }
 
   return upsertedCount;
+}
+
+/**
+ * Deterministic SQL recomputation helper (preserves exact prior export signature).
+ */
+export async function recomputeMerchantRootCauseFindings(
+  merchantId: string,
+  actorProfileId?: string
+) {
+  const candidates = await computeMerchantRootCauseCandidates(merchantId);
+  return persistMerchantRootCauseFindings({
+    merchantId,
+    candidates,
+    actorProfileId,
+  });
 }
 
 export async function listMerchantRootCauseFindings(merchantId: string) {
@@ -221,7 +399,10 @@ export async function updateRootCauseStatus(params: {
     .returning({ id: rootCauseFindings.id });
 
   if (!updated) {
-    throw new AppError("NOT_FOUND", "Root cause finding not found for this merchant.");
+    throw new AppError(
+      "NOT_FOUND",
+      "Root cause finding not found for this merchant."
+    );
   }
 
   await db.insert(auditLogs).values({

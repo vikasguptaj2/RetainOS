@@ -1,7 +1,8 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, ExternalLink, FileCheck2, ShieldAlert } from "lucide-react";
+import { ArrowLeft, Cpu, ExternalLink, FileCheck2, ShieldAlert } from "lucide-react";
+import { EvidenceReassessButton } from "@/components/merchant/evidence-reassess-button";
 import { MerchantReturnDecisionForm } from "@/components/merchant/merchant-return-decision-form";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -51,8 +52,16 @@ async function MerchantReturnDetailContent({
     notFound();
   }
 
-  const { returnRequest, items, evidence, assessments, offers, history, exchangeOrder } =
-    detail;
+  const {
+    returnRequest,
+    items,
+    evidence,
+    assessments,
+    offers,
+    history,
+    exchangeOrder,
+    aiSessions,
+  } = detail;
 
   return (
     <div className="space-y-6">
@@ -234,14 +243,20 @@ async function MerchantReturnDetailContent({
 
           {/* Evidence Assessments */}
           <Card>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <FileCheck2 className="h-4 w-4 text-accent" />
-                Evidence &amp; Triage Assessments ({assessments.length})
-              </CardTitle>
-              <CardDescription>
-                Auditable distinction between deterministic triage and AI vision analysis.
-              </CardDescription>
+            <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+              <div>
+                <CardTitle className="flex items-center gap-2">
+                  <FileCheck2 className="h-4 w-4 text-accent" />
+                  Evidence &amp; Triage Assessments ({assessments.length})
+                </CardTitle>
+                <CardDescription>
+                  Auditable distinction between deterministic triage and AI vision analysis.
+                </CardDescription>
+              </div>
+              <EvidenceReassessButton
+                returnRequestId={returnRequest.id}
+                hasEvidence={evidence.length > 0}
+              />
             </CardHeader>
             <CardContent className="space-y-3">
               {assessments.length === 0 ? (
@@ -386,6 +401,111 @@ async function MerchantReturnDetailContent({
               )}
             </CardContent>
           </Card>
+
+          {/* AI Engine Sessions & Tool Call Trace */}
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Cpu className="h-4 w-4 text-accent" />
+                AI Orchestration &amp; Tool Trace ({aiSessions.length})
+              </CardTitle>
+              <CardDescription>
+                Live provider/model attribution, execution mode, fallback reasons, token usage, and audited tool outcomes.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {aiSessions.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  No AI or deterministic engine sessions recorded on this return yet.
+                </p>
+              ) : (
+                aiSessions.map((session) => {
+                  const executionMode =
+                    typeof session.inputSummaryJson?.executionMode === "string"
+                      ? session.inputSummaryJson.executionMode
+                      : session.provider === "deterministic"
+                        ? "deterministic"
+                        : "ai";
+                  const fallbackReason =
+                    typeof session.inputSummaryJson?.fallbackReason === "string"
+                      ? session.inputSummaryJson.fallbackReason
+                      : null;
+
+                  return (
+                    <div
+                      key={session.id}
+                      className="rounded-md border border-border bg-surface-muted/30 p-3.5 space-y-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono font-semibold text-foreground">
+                            {session.engineName}
+                          </span>
+                          <Badge
+                            tone={executionMode === "ai" ? "accent" : "neutral"}
+                          >
+                            mode: {executionMode}
+                          </Badge>
+                          <Badge tone="neutral">
+                            {session.provider} · {session.modelId}
+                          </Badge>
+                          <Badge
+                            tone={
+                              session.status === "completed"
+                                ? "success"
+                                : session.status === "escalated"
+                                  ? "warning"
+                                  : session.status === "failed"
+                                    ? "danger"
+                                    : "neutral"
+                            }
+                          >
+                            {session.status}
+                          </Badge>
+                        </div>
+                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                          {session.latencyMs !== null
+                            ? `${session.latencyMs} ms`
+                            : "—"}
+                          {session.tokenUsageJson?.totalTokens
+                            ? ` · ${session.tokenUsageJson.inputTokens ?? 0} in / ${session.tokenUsageJson.outputTokens ?? 0} out (${session.tokenUsageJson.totalTokens} tok)`
+                            : ""}
+                        </span>
+                      </div>
+
+                      {session.decisionSummary ? (
+                        <p className="text-foreground">
+                          {session.decisionSummary}
+                        </p>
+                      ) : null}
+
+                      {fallbackReason && executionMode !== "ai" ? (
+                        <p className="text-[11px] text-muted-foreground">
+                          <span className="font-semibold text-foreground">
+                            Fallback reason:{" "}
+                          </span>
+                          {fallbackReason}
+                        </p>
+                      ) : null}
+
+                      {session.toolEvents.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {session.toolEvents.map((ev) => (
+                            <span
+                              key={ev.id}
+                              className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
+                            >
+                              {ev.toolName} · {ev.status} ({ev.durationMs}ms)
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })
+              )}
+            </CardContent>
+          </Card>
         </div>
 
         {/* Right Column: Decision Controls + Audit Timeline */}
@@ -421,7 +541,9 @@ async function MerchantReturnDetailContent({
                       day: "numeric",
                       hour: "2-digit",
                       minute: "2-digit",
-                    })}
+                      timeZone: "UTC",
+                    })}{" "}
+                    UTC
                   </p>
                 </div>
               ))}
