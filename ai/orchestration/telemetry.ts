@@ -3,8 +3,12 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { aiSessions, aiToolEvents } from "@/db/schema";
 import type { AICapabilityResolution } from "@/ai/providers/capabilities";
+import {
+  redactSensitiveRecord,
+  sanitizeExternalErrorMessage,
+} from "@/lib/security/error-sanitizer";
 
-export type AIExecutionMode = "deterministic" | "manual" | "ai";
+export type AIExecutionMode = "deterministic" | "manual" | "ai" | "mock_test";
 
 export interface AISessionHandle {
   sessionId: string;
@@ -16,10 +20,33 @@ export interface AISessionHandle {
   inputSummaryJson: Record<string, unknown>;
 }
 
+function formatPersistedProvider(
+  mode: AIExecutionMode,
+  provider: string
+): string {
+  if (mode === "ai") return provider;
+  if (mode === "mock_test") {
+    return provider.startsWith("mock:") ? provider : `mock:${provider}`;
+  }
+  return mode;
+}
+
+function formatPersistedModelId(
+  mode: AIExecutionMode,
+  modelId: string
+): string {
+  if (mode === "ai") return modelId;
+  if (mode === "mock_test") {
+    return modelId.startsWith("mock:") ? modelId : `mock:${modelId}`;
+  }
+  return `${mode}-v1`;
+}
+
 export async function startAISession(params: {
   merchantId: string;
   returnRequestId?: string | null;
   engineName: string;
+  requestedCapability?: string;
   executionMode: AIExecutionMode;
   executedProvider: string;
   executedModelId: string;
@@ -27,26 +54,28 @@ export async function startAISession(params: {
   fallbackReason?: string;
   inputSummaryJson: Record<string, unknown>;
 }): Promise<AISessionHandle> {
-  // Never attribute execution to an external AI provider unless an actual AI call is executed
-  const persistedProvider =
-    params.executionMode === "ai"
-      ? params.executedProvider
-      : params.executionMode;
-  const persistedModelId =
-    params.executionMode === "ai"
-      ? params.executedModelId
-      : `${params.executionMode}-v1`;
+  // Never attribute live execution unless an actual live external AI call runs
+  const persistedProvider = formatPersistedProvider(
+    params.executionMode,
+    params.executedProvider
+  );
+  const persistedModelId = formatPersistedModelId(
+    params.executionMode,
+    params.executedModelId
+  );
 
-  const inputSummaryJson: Record<string, unknown> = {
+  const sanitizedSummary = redactSensitiveRecord({
     ...params.inputSummaryJson,
+    requestedCapability: params.requestedCapability ?? null,
     executionMode: params.executionMode,
+    isMockedTest: params.executionMode === "mock_test",
     configuredPrimaryProvider:
       params.configuredRoute?.selectedProvider ?? null,
     configuredModelId: params.configuredRoute?.selectedModelId ?? null,
     configuredRouteMode: params.configuredRoute?.mode ?? null,
     fallbackReason:
       params.fallbackReason ?? params.configuredRoute?.reason ?? null,
-  };
+  });
 
   const [row] = await db
     .insert(aiSessions)
@@ -57,7 +86,7 @@ export async function startAISession(params: {
       provider: persistedProvider,
       modelId: persistedModelId,
       status: "active",
-      inputSummaryJson,
+      inputSummaryJson: sanitizedSummary,
     })
     .returning({ id: aiSessions.id });
 
@@ -68,13 +97,13 @@ export async function startAISession(params: {
     executionMode: params.executionMode,
     executedProvider: persistedProvider,
     executedModelId: persistedModelId,
-    inputSummaryJson,
+    inputSummaryJson: sanitizedSummary,
   };
 }
 
 /**
  * Updates session attribution in-place once runtime execution resolves which
- * provider/model actually ran (or whether runtime fallback dropped to deterministic).
+ * provider/model actually ran (or whether execution was a mocked test or deterministic).
  */
 export function syncAISessionExecution(
   session: AISessionHandle,
@@ -86,25 +115,28 @@ export function syncAISessionExecution(
   }
 ): void {
   session.executionMode = update.executionMode;
-  session.executedProvider =
-    update.executionMode === "ai"
-      ? update.executedProvider
-      : update.executionMode;
-  session.executedModelId =
-    update.executionMode === "ai"
-      ? update.executedModelId
-      : `${update.executionMode}-v1`;
+  session.executedProvider = formatPersistedProvider(
+    update.executionMode,
+    update.executedProvider
+  );
+  session.executedModelId = formatPersistedModelId(
+    update.executionMode,
+    update.executedModelId
+  );
 
-  const reasons = (update.fallbackReasons ?? []).filter(Boolean);
-  session.inputSummaryJson = {
+  const reasons = (update.fallbackReasons ?? [])
+    .filter(Boolean)
+    .map((r) => sanitizeExternalErrorMessage(r));
+  session.inputSummaryJson = redactSensitiveRecord({
     ...session.inputSummaryJson,
     executionMode: session.executionMode,
+    isMockedTest: session.executionMode === "mock_test",
     fallbackReason:
       reasons.length > 0
         ? reasons.join(" | ")
         : session.inputSummaryJson.fallbackReason ?? null,
     fallbackReasons: reasons,
-  };
+  });
 }
 
 export async function recordAIToolEvent(params: {
@@ -122,9 +154,11 @@ export async function recordAIToolEvent(params: {
     toolName: params.toolName,
     status: params.status,
     durationMs: Math.max(0, Math.trunc(params.durationMs)),
-    inputJson: params.inputJson,
-    outputSummaryJson: params.outputSummaryJson,
-    errorMessage: params.errorMessage ?? null,
+    inputJson: redactSensitiveRecord(params.inputJson),
+    outputSummaryJson: redactSensitiveRecord(params.outputSummaryJson),
+    errorMessage: params.errorMessage
+      ? sanitizeExternalErrorMessage(params.errorMessage)
+      : null,
   });
 }
 
@@ -159,21 +193,23 @@ export async function completeAISession(params: {
   }
 
   const latencyMs = Math.max(0, Date.now() - params.session.startedAtMs);
+  const hasUsage =
+    params.session.executionMode === "ai" ||
+    params.session.executionMode === "mock_test";
+
   await db
     .update(aiSessions)
     .set({
       provider: params.session.executedProvider,
       modelId: params.session.executedModelId,
       status: params.status,
-      inputSummaryJson: params.session.inputSummaryJson,
-      decisionSummary: params.decisionSummary,
+      inputSummaryJson: redactSensitiveRecord(params.session.inputSummaryJson),
+      decisionSummary: sanitizeExternalErrorMessage(params.decisionSummary, params.decisionSummary),
       latencyMs,
-      // Token usage is only recorded when an actual AI model execution returns usage metrics
-      tokenUsageJson:
-        params.session.executionMode === "ai"
-          ? (params.tokenUsageJson ?? null)
-          : null,
-      errorMessage: params.errorMessage ?? null,
+      tokenUsageJson: hasUsage ? (params.tokenUsageJson ?? null) : null,
+      errorMessage: params.errorMessage
+        ? sanitizeExternalErrorMessage(params.errorMessage)
+        : null,
       completedAt: new Date(),
     })
     .where(eq(aiSessions.id, params.session.sessionId));
@@ -183,7 +219,9 @@ function sessionFallbackUpdate(
   session: AISessionHandle,
   fallbackReasons: string[]
 ): void {
-  const reasons = fallbackReasons.filter(Boolean);
+  const reasons = fallbackReasons
+    .filter(Boolean)
+    .map((r) => sanitizeExternalErrorMessage(r));
   if (reasons.length === 0) return;
   session.inputSummaryJson = {
     ...session.inputSummaryJson,

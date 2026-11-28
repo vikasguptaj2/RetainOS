@@ -49,6 +49,7 @@ export function CatalogGrid({ products }: { products: StorefrontProductDTO[] }) 
         return (
           <div
             key={product.id}
+            data-product-slug={product.slug}
             className="flex flex-col overflow-hidden rounded-lg border border-border bg-surface transition-colors hover:border-zinc-300"
           >
             <Link

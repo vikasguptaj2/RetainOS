@@ -150,6 +150,49 @@ export async function uploadReturnEvidenceFile(params: {
     const cleanFileName = params.fileName.slice(0, 120);
     const cleanCaption = params.caption?.trim() || null;
 
+    // Include up to 3 prior uploaded evidence images so multi-image context is assessed holistically
+    const priorEvidenceRows = await db
+      .select()
+      .from(returnEvidence)
+      .where(
+        and(
+          eq(returnEvidence.returnRequestId, ret.id),
+          isNull(returnEvidence.deletedAt)
+        )
+      )
+      .orderBy(desc(returnEvidence.createdAt))
+      .limit(3);
+
+    const priorHydratedFiles = await Promise.all(
+      priorEvidenceRows.map(async (ev) => {
+        try {
+          const downloaded = await getAuthorizedEvidenceBytes({
+            merchantId: ret.merchantId,
+            returnRequestId: ret.id,
+            evidenceId: ev.id,
+          });
+          return {
+            id: ev.id,
+            fileName: ev.fileName,
+            mimeType: downloaded.mimeType,
+            fileSizeBytes: ev.fileSizeBytes,
+            sha256Prefix: ev.sha256Checksum?.slice(0, 12),
+            caption: ev.caption,
+            bytes: downloaded.bytes,
+          };
+        } catch {
+          return {
+            id: ev.id,
+            fileName: ev.fileName,
+            mimeType: ev.mimeType,
+            fileSizeBytes: ev.fileSizeBytes,
+            sha256Prefix: ev.sha256Checksum?.slice(0, 12),
+            caption: ev.caption,
+          };
+        }
+      })
+    );
+
     const { sessionId: aiSessionId, result: assessment } =
       await runEvidenceAssessmentEngine({
         merchantId: ret.merchantId,
@@ -171,6 +214,7 @@ export async function uploadReturnEvidenceFile(params: {
             caption: cleanCaption,
             bytes: params.bytes,
           },
+          ...priorHydratedFiles,
         ],
       });
 
@@ -627,38 +671,57 @@ export async function reassessReturnEvidenceWithVision(params: {
       evidenceFiles: hydratedFiles,
     });
 
-  await db.insert(evidenceAssessments).values({
-    merchantId: ret.merchantId,
-    returnRequestId: ret.id,
-    returnEvidenceId: uploadedRows[0].id,
-    aiSessionId,
-    source: result.sourceMode === "ai_vision" ? "ai" : "deterministic",
-    reportedIssue: result.reportedIssue,
-    observableEvidence: result.observableEvidence,
-    evidenceQuality: result.evidenceQuality,
-    productConsistency: result.productConsistency,
-    uncertaintyNotes: result.uncertaintyNotes,
-    recommendedNextAction: result.recommendedNextAction,
-    requiresManualReview: result.requiresManualReview,
-    reviewerProfileId: params.actorProfileId,
-    reviewedAt: new Date(),
-  });
+  await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select id from public.return_requests where id = ${ret.id} for update`
+    );
 
-  await db.insert(auditLogs).values({
-    merchantId: ret.merchantId,
-    actorProfileId: params.actorProfileId,
-    actorRole: "merchant",
-    action: "evidence.reassessed",
-    entityType: "return_request",
-    entityId: ret.id,
-    metadataJson: {
+    await tx.insert(evidenceAssessments).values({
+      merchantId: ret.merchantId,
+      returnRequestId: ret.id,
+      returnEvidenceId: uploadedRows[0].id,
       aiSessionId,
-      sourceMode: result.sourceMode,
-      provider: executionMeta.executedProvider,
-      modelId: executionMeta.executedModelId,
+      source: result.sourceMode === "ai_vision" ? "ai" : "deterministic",
+      reportedIssue: result.reportedIssue,
+      observableEvidence: result.observableEvidence,
       evidenceQuality: result.evidenceQuality,
+      productConsistency: result.productConsistency,
+      uncertaintyNotes: result.uncertaintyNotes,
+      recommendedNextAction: result.recommendedNextAction,
       requiresManualReview: result.requiresManualReview,
-    },
+      reviewerProfileId: params.actorProfileId,
+      reviewedAt: new Date(),
+    });
+
+    if (
+      result.requiresManualReview &&
+      !ret.requiresManualReview &&
+      !["COMPLETED", "CANCELLED", "REJECTED", "EXCHANGE_ACCEPTED", "RESOLVED"].includes(
+        ret.status
+      )
+    ) {
+      await tx
+        .update(returnRequests)
+        .set({ requiresManualReview: true, updatedAt: new Date() })
+        .where(eq(returnRequests.id, ret.id));
+    }
+
+    await tx.insert(auditLogs).values({
+      merchantId: ret.merchantId,
+      actorProfileId: params.actorProfileId,
+      actorRole: "merchant",
+      action: "evidence.reassessed",
+      entityType: "return_request",
+      entityId: ret.id,
+      metadataJson: {
+        aiSessionId,
+        sourceMode: result.sourceMode,
+        provider: executionMeta.executedProvider,
+        modelId: executionMeta.executedModelId,
+        evidenceQuality: result.evidenceQuality,
+        requiresManualReview: result.requiresManualReview,
+      },
+    });
   });
 
   return { assessment: result, executionMeta };

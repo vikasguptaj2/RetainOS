@@ -5,6 +5,7 @@ import {
   executeAIInference,
   type AIModelOverrideEntry,
 } from "@/ai/providers/execution";
+import { resolveIsolatedE2EMockModels } from "@/lib/env/test-harness";
 import {
   buildEvidenceAssessmentSystemPrompt,
   wrapUntrustedContext,
@@ -13,8 +14,10 @@ import {
   completeAISession,
   recordAIToolEvent,
   startAISession,
+  type AIExecutionMode,
 } from "@/ai/orchestration/telemetry";
 import { getAuthorizedEvidenceBytes } from "@/features/evidence/service";
+import { detectImageMimeFromBytes } from "@/lib/security/upload-validation";
 
 export const evidenceAssessmentOutputSchema = z.object({
   reportedIssue: z.string(),
@@ -35,7 +38,7 @@ export const evidenceAssessmentOutputSchema = z.object({
   uncertaintyNotes: z.string(),
   recommendedNextAction: z.string(),
   requiresManualReview: z.boolean(),
-  sourceMode: z.enum(["deterministic", "ai_vision"]),
+  sourceMode: z.enum(["deterministic", "ai_vision", "mock_test"]),
 });
 
 export type EvidenceAssessmentOutput = z.infer<
@@ -79,7 +82,7 @@ export async function runEvidenceAssessmentEngine(params: {
   sessionId: string;
   result: EvidenceAssessmentOutput;
   executionMeta: {
-    executionMode: "ai" | "deterministic";
+    executionMode: AIExecutionMode;
     executedProvider: string;
     executedModelId: string;
     fallbackReasons: string[];
@@ -128,10 +131,14 @@ export async function runEvidenceAssessmentEngine(params: {
     highValueClaim;
 
   try {
+    const effectiveOverrides = params.overrideModels?.length
+      ? params.overrideModels
+      : (await resolveIsolatedE2EMockModels("vision")) ?? undefined;
+
     let resolvedFiles: EvidenceAssessmentFileInput[] = params.evidenceFiles;
     const canTryVision =
       hasFiles &&
-      (Boolean(params.overrideModels?.length) ||
+      (Boolean(effectiveOverrides?.length) ||
         aiConfig.route.mode === "provider_ready");
 
     if (canTryVision && !params.skipStorageFetch) {
@@ -156,14 +163,17 @@ export async function runEvidenceAssessmentEngine(params: {
       );
     }
 
-    const visionReadyImages = resolvedFiles.filter(
-      (f): f is EvidenceAssessmentFileInput & { bytes: Uint8Array } =>
-        Boolean(f.bytes && f.bytes.byteLength > 0)
-    );
+    const visionReadyImages = resolvedFiles
+      .slice(0, 4)
+      .filter((f): f is EvidenceAssessmentFileInput & { bytes: Uint8Array } => {
+        if (!f.bytes || f.bytes.byteLength === 0) return false;
+        const verifiedMime = detectImageMimeFromBytes(f.bytes);
+        return Boolean(verifiedMime);
+      });
 
     const fallbackReasons: string[] = [];
     let rawResult: EvidenceAssessmentOutput | null = null;
-    let executedMode: "ai" | "deterministic" = "deterministic";
+    let executedMode: AIExecutionMode = "deterministic";
     let executedProvider = "deterministic";
     let executedModelId = "deterministic-v1";
     let tokenUsage: {
@@ -181,7 +191,7 @@ export async function runEvidenceAssessmentEngine(params: {
         .join("\n");
 
       const inspectionPrompt = [
-        `Inspect the uploaded evidence image(s) for return request ${params.returnRequestId}.`,
+        `Inspect the ${visionReadyImages.length} attached evidence image(s) for return request ${params.returnRequestId}.`,
         `Expected Product: ${params.productLabel}`,
         `Expected SKU(s): ${params.skuList.join(", ") || "N/A"}`,
         `Reported Reason: ${params.reportedReason}`,
@@ -190,9 +200,9 @@ export async function runEvidenceAssessmentEngine(params: {
         promptContext,
         wrapUntrustedContext("evidence_file_captions", captionsText),
         "",
-        "Assess only what is visibly observable in the image(s):",
+        "Assess only what is visibly observable across the attached image(s):",
         "- Describe concrete physical observations without inventing serial numbers or damage you cannot see.",
-        "- If blurry, poorly lit, obstructed, or product identity is uncertain, mark requiresManualReview=true.",
+        "- If blurry, poorly lit, obstructed, contradictory across images, or product identity is uncertain, mark requiresManualReview=true.",
         "- Never state or imply an automatic return rejection.",
       ].join("\n");
 
@@ -201,7 +211,7 @@ export async function runEvidenceAssessmentEngine(params: {
         system: systemPrompt,
         schema: visionModelSchema,
         maxSteps: 1,
-        overrideModels: params.overrideModels,
+        overrideModels: effectiveOverrides,
         verifyCatalog: params.verifyCatalog,
         messages: [
           {
@@ -211,7 +221,8 @@ export async function runEvidenceAssessmentEngine(params: {
               ...visionReadyImages.map((img) => ({
                 type: "file" as const,
                 data: img.bytes,
-                mediaType: img.mimeType,
+                mediaType:
+                  detectImageMimeFromBytes(img.bytes) ?? img.mimeType,
               })),
             ],
           },
@@ -234,6 +245,7 @@ export async function runEvidenceAssessmentEngine(params: {
             ? " High-value return threshold requires merchant manual sign-off alongside Vision findings."
             : "";
 
+        const isMockTest = aiResponse.executionMode === "mock_test";
         rawResult = evidenceAssessmentOutputSchema.parse({
           reportedIssue: modelOut.reportedIssue,
           observableEvidence: modelOut.observableEvidence,
@@ -244,10 +256,10 @@ export async function runEvidenceAssessmentEngine(params: {
             ? `${modelOut.recommendedNextAction} (Manual merchant confirmation required; eligible exchange and refund paths remain open.)`
             : modelOut.recommendedNextAction,
           requiresManualReview: enforcesManualReview,
-          sourceMode: "ai_vision",
+          sourceMode: isMockTest ? "mock_test" : "ai_vision",
         });
 
-        executedMode = "ai";
+        executedMode = aiResponse.executionMode;
         executedProvider = aiResponse.executedProvider;
         executedModelId = aiResponse.executedModelId;
         tokenUsage = aiResponse.usage;
@@ -306,7 +318,9 @@ export async function runEvidenceAssessmentEngine(params: {
       decisionSummary:
         executedMode === "ai"
           ? `Vision AI (${executedProvider}/${executedModelId}) assessed quality=${result.evidenceQuality}, consistency=${result.productConsistency}, manualReview=${String(result.requiresManualReview)}.`
-          : `Deterministic intake (${result.evidenceQuality}); manualReview=${String(result.requiresManualReview)}.`,
+          : executedMode === "mock_test"
+            ? `Mock Test Vision (${executedProvider}/${executedModelId}) assessed quality=${result.evidenceQuality}, consistency=${result.productConsistency}, manualReview=${String(result.requiresManualReview)}.`
+            : `Deterministic intake (${result.evidenceQuality}); manualReview=${String(result.requiresManualReview)}.`,
     });
 
     return {

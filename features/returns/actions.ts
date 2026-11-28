@@ -5,6 +5,8 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { resolutionSessions, returnRequests } from "@/db/schema";
 import { requireViewerForApi } from "@/lib/auth/guards";
+import { sanitizePublicActionError } from "@/lib/security/error-sanitizer";
+import { enforceRateLimit } from "@/lib/security/rate-limit";
 import { initiateReturnRequest } from "@/features/returns/service";
 import { handleCustomerTroubleshootingFeedback } from "@/features/troubleshooting/service";
 import {
@@ -45,13 +47,18 @@ export async function initiateReturnAction(payload: {
 }): Promise<{ returnRequestId?: string; error?: string }> {
   try {
     const viewer = await requireViewerForApi();
+    enforceRateLimit({
+      key: `returns:initiate:${viewer.userId}`,
+      maxRequests: 20,
+      windowMs: 10 * 60 * 1000,
+    });
     const returnRequestId = await initiateReturnRequest(viewer, payload);
     revalidatePath("/returns");
     revalidatePath("/merchant");
     return { returnRequestId };
   } catch (err) {
     return {
-      error: err instanceof Error ? err.message : "Could not initiate return.",
+      error: sanitizePublicActionError(err, "Could not initiate return."),
     };
   }
 }
@@ -63,6 +70,11 @@ export async function submitTroubleshootingAction(payload: {
 }): Promise<{ ok?: boolean; error?: string }> {
   try {
     const viewer = await requireViewerForApi();
+    enforceRateLimit({
+      key: `ai:troubleshoot:${viewer.userId}`,
+      maxRequests: 30,
+      windowMs: 10 * 60 * 1000,
+    });
     const result = await handleCustomerTroubleshootingFeedback({
       viewer,
       returnRequestId: payload.returnRequestId,
@@ -98,10 +110,10 @@ export async function submitTroubleshootingAction(payload: {
     return { ok: true };
   } catch (err) {
     return {
-      error:
-        err instanceof Error
-          ? err.message
-          : "Unable to process troubleshooting feedback.",
+      error: sanitizePublicActionError(
+        err,
+        "Unable to process troubleshooting feedback."
+      ),
     };
   }
 }
@@ -111,6 +123,11 @@ export async function loadExchangeOffersAction(
 ): Promise<{ ok?: boolean; error?: string }> {
   try {
     const viewer = await requireViewerForApi();
+    enforceRateLimit({
+      key: `ai:exchange:${viewer.userId}`,
+      maxRequests: 25,
+      windowMs: 10 * 60 * 1000,
+    });
     const customerIds = viewer.customerAccounts.map((c) => c.customerId);
     const [ret] = await db
       .select({
@@ -144,10 +161,7 @@ export async function loadExchangeOffersAction(
     return { ok: true };
   } catch (err) {
     return {
-      error:
-        err instanceof Error
-          ? err.message
-          : "Unable to load exchange offers.",
+      error: sanitizePublicActionError(err, "Unable to load exchange offers."),
     };
   }
 }
@@ -159,6 +173,11 @@ export async function acceptExchangeOfferAction(payload: {
 }): Promise<{ ok?: boolean; error?: string }> {
   try {
     const viewer = await requireViewerForApi();
+    enforceRateLimit({
+      key: `exchange:accept:${viewer.userId}`,
+      maxRequests: 20,
+      windowMs: 10 * 60 * 1000,
+    });
     await acceptExchangeOfferAtomic(viewer, payload);
     revalidatePath(`/returns/${payload.returnRequestId}`);
     revalidatePath("/returns");
@@ -167,10 +186,7 @@ export async function acceptExchangeOfferAction(payload: {
     return { ok: true };
   } catch (err) {
     return {
-      error:
-        err instanceof Error
-          ? err.message
-          : "Unable to accept exchange offer.",
+      error: sanitizePublicActionError(err, "Unable to accept exchange offer."),
     };
   }
 }
@@ -182,6 +198,11 @@ export async function requestRefundAction(payload: {
 }): Promise<{ ok?: boolean; error?: string }> {
   try {
     const viewer = await requireViewerForApi();
+    enforceRateLimit({
+      key: `refund:request:${viewer.userId}`,
+      maxRequests: 20,
+      windowMs: 10 * 60 * 1000,
+    });
     await requestReturnRefundAtomic(viewer, payload);
     revalidatePath(`/returns/${payload.returnRequestId}`);
     revalidatePath("/returns");
@@ -189,8 +210,7 @@ export async function requestRefundAction(payload: {
     return { ok: true };
   } catch (err) {
     return {
-      error:
-        err instanceof Error ? err.message : "Unable to submit refund request.",
+      error: sanitizePublicActionError(err, "Unable to submit refund request."),
     };
   }
 }

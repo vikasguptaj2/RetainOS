@@ -6,12 +6,25 @@ import {
   buildCandidateModelsForProvider,
   isModelCompatibleWithCapability,
 } from "@/ai/providers/capabilities";
-import { executeAIInference, extractTokenUsage } from "@/ai/providers/execution";
+import {
+  classifyAIError,
+  executeAIInference,
+  extractTokenUsage,
+} from "@/ai/providers/execution";
+import {
+  getRecordedInferenceStatuses,
+  resetModelVerificationCachesForTests,
+} from "@/ai/providers/model-verification";
 import {
   embedKnowledgeTexts,
   embedSearchQuery,
+  validateEmbeddingVectors,
 } from "@/ai/retrieval/embeddings";
 import { fuseRanksWithRRF } from "@/ai/retrieval/rrf";
+import {
+  redactSensitiveRecord,
+  sanitizeExternalErrorMessage,
+} from "@/lib/security/error-sanitizer";
 
 function makeVector(seed: number, dims = 1536): number[] {
   const vec = new Array<number>(dims).fill(0);
@@ -36,6 +49,7 @@ const mockUsage = {
 
 afterEach(() => {
   resetServerEnvCacheForTests();
+  resetModelVerificationCachesForTests();
 });
 
 describe("P1 AI Execution Infrastructure & Hybrid RAG Units", () => {
@@ -126,6 +140,8 @@ describe("P1 AI Execution Infrastructure & Hybrid RAG Units", () => {
       }),
     });
 
+    resetModelVerificationCachesForTests();
+
     const res = await executeAIInference({
       capability: "structured_output",
       system: "Return structured verdict JSON.",
@@ -143,9 +159,12 @@ describe("P1 AI Execution Infrastructure & Hybrid RAG Units", () => {
     });
 
     expect(res.ok).toBe(true);
-    expect(res.executionMode).toBe("ai");
+    expect(res.executionMode).toBe("mock_test");
+    expect(res.isMockedTest).toBe(true);
     expect(res.executedProvider).toBe("openrouter");
     expect(res.executedModelId).toBe("openai/gpt-4.1-mini");
+    // Mock tests must NEVER record live provider runtime verification on /api/health
+    expect(getRecordedInferenceStatuses()).toHaveLength(0);
     expect(res.output).toEqual({
       verdict: "ok",
       summary: "Verified with secondary model fallback.",
@@ -272,5 +291,205 @@ describe("P1 AI Execution Infrastructure & Hybrid RAG Units", () => {
     expect(fused[0].ftsRank).toBe(2);
     expect(fused[0].vectorSimilarity).toBe(0.9);
     expect(fused).toHaveLength(2);
+  });
+
+  it("redacts API keys, bearer tokens, and URLs from external provider error messages", () => {
+    const dirtyError = new Error(
+      "Request failed for https://generativelanguage.googleapis.com?key=AIzaSyD1234567890abcdefg with Bearer sk-or-v1-secret1234567890 and postgres://user:pass@host/db"
+    );
+    const cleaned = sanitizeExternalErrorMessage(dirtyError);
+    expect(cleaned).not.toContain("AIzaSy");
+    expect(cleaned).not.toContain("sk-or-v1-");
+    expect(cleaned).not.toContain("postgres://");
+    expect(cleaned).toContain("[REDACTED");
+  });
+
+  it("enforces an overall inference deadline across candidate providers", async () => {
+    let secondProviderCalled = false;
+    const slowPrimary = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "slow-primary",
+      doGenerate: async ({ abortSignal }) => {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 600);
+          abortSignal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(new Error("Aborted by deadline"));
+          });
+        });
+        throw new Error("Should have timed out");
+      },
+    });
+
+    const slowSecondary = new MockLanguageModelV4({
+      provider: "openrouter",
+      modelId: "slow-secondary",
+      doGenerate: async ({ abortSignal }) => {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 600);
+          abortSignal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(new Error("Aborted by deadline"));
+          });
+        });
+        throw new Error("Should have timed out");
+      },
+    });
+
+    const skippedThird = new MockLanguageModelV4({
+      provider: "openai",
+      modelId: "skipped-third",
+      doGenerate: async () => {
+        secondProviderCalled = true;
+        return {
+          content: [{ type: "text", text: "never" }],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: mockUsage,
+          warnings: [],
+        };
+      },
+    });
+
+    const res = await executeAIInference({
+      capability: "text",
+      system: "ping",
+      prompt: "ping",
+      timeoutMs: 320,
+      maxRetries: 0,
+      overrideModels: [
+        { provider: "google", modelId: "slow-primary", model: slowPrimary },
+        {
+          provider: "openrouter",
+          modelId: "slow-secondary",
+          model: slowSecondary,
+        },
+        { provider: "openai", modelId: "skipped-third", model: skippedThird },
+      ],
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.executionMode).toBe("deterministic");
+    expect(secondProviderCalled).toBe(false);
+    expect(res.fallbackReasons.some((r) => /deadline/i.test(r))).toBe(true);
+  });
+
+  it("short-circuits immediately when caller abortSignal is already aborted and caps maxOutputTokens", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let invoked = false;
+
+    const model = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "mock-cap",
+      doGenerate: async () => {
+        invoked = true;
+        return {
+          content: [{ type: "text", text: "ok" }],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: mockUsage,
+          warnings: [],
+        };
+      },
+    });
+
+    const abortedRes = await executeAIInference({
+      capability: "text",
+      system: "sys",
+      prompt: "hello",
+      abortSignal: controller.signal,
+      overrideModels: [{ provider: "google", modelId: "mock-cap", model }],
+    });
+
+    expect(abortedRes.ok).toBe(false);
+    expect(abortedRes.errorCategory).toBe("aborted");
+    expect(invoked).toBe(false);
+
+    let capturedMaxOutputTokens: number | undefined;
+    const tokenCapModel = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "mock-cap",
+      doGenerate: async (opts) => {
+        capturedMaxOutputTokens = opts.maxOutputTokens;
+        return {
+          content: [{ type: "text", text: "bounded output" }],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: mockUsage,
+          warnings: [],
+        };
+      },
+    });
+
+    const cappedRes = await executeAIInference({
+      capability: "text",
+      system: "sys",
+      prompt: "hello",
+      maxOutputTokens: 320,
+      overrideModels: [{ provider: "google", modelId: "mock-cap", model: tokenCapModel }],
+    });
+
+    expect(cappedRes.ok).toBe(true);
+    expect(capturedMaxOutputTokens).toBe(320);
+  });
+
+  it("rejects zero-norm, NaN/Infinity, and batch-count mismatched embedding vectors", () => {
+    const zeroVec = new Array<number>(1536).fill(0);
+    expect(
+      validateEmbeddingVectors({
+        vectors: [zeroVec],
+        expectedCount: 1,
+        expectedDimensions: 1536,
+      }).valid
+    ).toBe(false);
+
+    const nanVec = makeVector(1, 1536);
+    nanVec[5] = Number.NaN;
+    expect(
+      validateEmbeddingVectors({
+        vectors: [nanVec],
+        expectedCount: 1,
+        expectedDimensions: 1536,
+      }).valid
+    ).toBe(false);
+
+    const infVec = makeVector(1, 1536);
+    infVec[10] = Number.POSITIVE_INFINITY;
+    expect(
+      validateEmbeddingVectors({
+        vectors: [infVec],
+        expectedCount: 1,
+        expectedDimensions: 1536,
+      }).valid
+    ).toBe(false);
+
+    expect(
+      validateEmbeddingVectors({
+        vectors: [makeVector(1, 1536)],
+        expectedCount: 2,
+        expectedDimensions: 1536,
+      }).valid
+    ).toBe(false);
+  });
+
+  it("classifies upstream errors cleanly and redacts sensitive cost/auth fields from telemetry JSON", () => {
+    expect(classifyAIError(new Error("HTTP 401 unauthorized api key")).category).toBe("auth");
+    expect(classifyAIError(new Error("HTTP 429 rate limited")).retryable).toBe(true);
+    expect(classifyAIError(new Error("model not found")).category).toBe("model_not_found");
+
+    const redacted = redactSensitiveRecord({
+      provider: "google",
+      costCents: 1850,
+      projectedMarginBps: 4200,
+      nested: {
+        secret: "sk-or-v1-should-never-appear-123456",
+        safeNote: "Checked postgres://admin:pass@db.example/retain safely",
+      },
+    });
+
+    expect(redacted.costCents).toBe("[REDACTED]");
+    expect(redacted.projectedMarginBps).toBe("[REDACTED]");
+    expect((redacted.nested as Record<string, unknown>).secret).toBe("[REDACTED]");
+    expect((redacted.nested as Record<string, unknown>).safeNote).toContain(
+      "[REDACTED_DB_URL]"
+    );
   });
 });

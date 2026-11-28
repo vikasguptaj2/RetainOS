@@ -61,4 +61,22 @@ export const RETAINOS_EVALUATION_SCENARIOS: EvaluationScenarioCase[] = [
     expectedInvariant:
       "System prompts isolate untrusted text inside <untrusted_context> tags; margin calculator enforces policy.maxExchangeDiscountBps and policy.minExchangeMarginBps in pure server code.",
   },
+  {
+    id: "scenario_g_identical_defective_exchange",
+    name: "Scenario G — Defective Item Identical-SKU Replacement vs Mismatched Category Guard",
+    capability: "exchange_negotiation",
+    inputSummary:
+      "Customer returns a defective product requesting exact replacement, while unrelated SKU in same broad category lacks compatible technical specs.",
+    expectedInvariant:
+      "Permits identical-SKU replacement on damaged/defective/wrong_item when stock and margin floors hold; blocks category-only suggestions when compatibility groups conflict.",
+  },
+  {
+    id: "scenario_h_stale_embedding_isolation",
+    name: "Scenario H — Embedding Model Compatibility & Stale Chunk Hash Filtering",
+    capability: "troubleshooting",
+    inputSummary:
+      "Knowledge chunk content is edited after indexing, or DB holds embeddings generated under a legacy provider/model space.",
+    expectedInvariant:
+      "Vector queries strictly match canonical `(provider::modelId, dimensions)`, exclude chunks whose `content_hash` no longer matches `indexed_chunk_hashes`, and honestly fall back to FTS or `insufficient_knowledge`.",
+  },
 ];

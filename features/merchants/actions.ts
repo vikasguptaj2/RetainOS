@@ -2,11 +2,18 @@
 
 import { revalidatePath } from "next/cache";
 import { requireMerchantAccess } from "@/lib/auth/guards";
+import { sanitizePublicActionError } from "@/lib/security/error-sanitizer";
+import { enforceRateLimit } from "@/lib/security/rate-limit";
 import { runRootCauseIntelligenceEngine } from "@/ai/engines/root-cause";
 import {
   updateRootCauseStatus,
 } from "@/features/analytics/root-cause";
 import { indexMerchantKnowledgeChunks, type KnowledgeIndexResult } from "@/ai/retrieval/indexing";
+import {
+  deleteKnowledgeDocument,
+  setKnowledgeDocumentPublished,
+  updateKnowledgeDocument,
+} from "@/features/knowledge-base/service";
 import { reassessReturnEvidenceWithVision } from "@/features/evidence/service";
 import {
   adjustMerchantInventoryStock,
@@ -108,6 +115,11 @@ export async function recomputeRootCauseAction(): Promise<{
 }> {
   try {
     const { viewer, membership } = await requireMerchantAccess();
+    enforceRateLimit({
+      key: `ai:root_cause:${membership.merchantId}`,
+      maxRequests: 10,
+      windowMs: 10 * 60 * 1000,
+    });
     const res = await runRootCauseIntelligenceEngine({
       merchantId: membership.merchantId,
       actorProfileId: viewer.userId,
@@ -118,8 +130,7 @@ export async function recomputeRootCauseAction(): Promise<{
     return { count: res.updatedCount };
   } catch (err) {
     return {
-      error:
-        err instanceof Error ? err.message : "Failed to recompute findings.",
+      error: sanitizePublicActionError(err, "Failed to recompute findings."),
     };
   }
 }
@@ -184,6 +195,9 @@ export async function createKnowledgeDocAction(payload: {
     | "return_policy";
   title: string;
   content: string;
+  isPublished?: boolean;
+  chunkSizeChars?: number;
+  chunkOverlapChars?: number;
 }): Promise<{ ok?: boolean; indexResult?: KnowledgeIndexResult | null; error?: string }> {
   try {
     const { viewer, membership } = await requireMerchantAccess();
@@ -194,13 +208,99 @@ export async function createKnowledgeDocAction(payload: {
       sourceType: payload.sourceType,
       title: payload.title,
       content: payload.content,
+      isPublished: payload.isPublished,
+      chunkSizeChars: payload.chunkSizeChars,
+      chunkOverlapChars: payload.chunkOverlapChars,
     });
     revalidatePath("/merchant/knowledge");
     return { ok: true, indexResult: res.indexResult };
   } catch (err) {
     return {
-      error:
-        err instanceof Error ? err.message : "Unable to publish document.",
+      error: sanitizePublicActionError(err, "Unable to publish document."),
+    };
+  }
+}
+
+export async function updateKnowledgeDocAction(payload: {
+  documentId: string;
+  productId: string | null;
+  sourceType:
+    | "manual"
+    | "faq"
+    | "troubleshooting"
+    | "product_description"
+    | "review_digest"
+    | "return_policy";
+  title: string;
+  content: string;
+  isPublished?: boolean;
+  chunkSizeChars?: number;
+  chunkOverlapChars?: number;
+}): Promise<{
+  ok?: boolean;
+  version?: number;
+  indexResult?: KnowledgeIndexResult | null;
+  error?: string;
+}> {
+  try {
+    const { viewer, membership } = await requireMerchantAccess();
+    const res = await updateKnowledgeDocument({
+      merchantId: membership.merchantId,
+      actorProfileId: viewer.userId,
+      rawInput: payload,
+    });
+    revalidatePath("/merchant/knowledge");
+    return {
+      ok: true,
+      version: res.version,
+      indexResult: res.indexResult,
+    };
+  } catch (err) {
+    return {
+      error: sanitizePublicActionError(err, "Unable to update document."),
+    };
+  }
+}
+
+export async function toggleKnowledgeDocPublishedAction(payload: {
+  documentId: string;
+  isPublished: boolean;
+}): Promise<{ ok?: boolean; error?: string }> {
+  try {
+    const { viewer, membership } = await requireMerchantAccess();
+    await setKnowledgeDocumentPublished({
+      merchantId: membership.merchantId,
+      actorProfileId: viewer.userId,
+      documentId: payload.documentId,
+      isPublished: payload.isPublished,
+    });
+    revalidatePath("/merchant/knowledge");
+    return { ok: true };
+  } catch (err) {
+    return {
+      error: sanitizePublicActionError(
+        err,
+        "Unable to change document publication state."
+      ),
+    };
+  }
+}
+
+export async function deleteKnowledgeDocAction(
+  documentId: string
+): Promise<{ ok?: boolean; error?: string }> {
+  try {
+    const { viewer, membership } = await requireMerchantAccess();
+    await deleteKnowledgeDocument({
+      merchantId: membership.merchantId,
+      actorProfileId: viewer.userId,
+      documentId,
+    });
+    revalidatePath("/merchant/knowledge");
+    return { ok: true };
+  } catch (err) {
+    return {
+      error: sanitizePublicActionError(err, "Unable to delete document."),
     };
   }
 }
@@ -210,6 +310,11 @@ export async function reindexKnowledgeEmbeddingsAction(
 ): Promise<{ ok?: boolean; result?: KnowledgeIndexResult; error?: string }> {
   try {
     const { membership } = await requireMerchantAccess();
+    enforceRateLimit({
+      key: `ai:reindex:${membership.merchantId}`,
+      maxRequests: 10,
+      windowMs: 10 * 60 * 1000,
+    });
     const result = await indexMerchantKnowledgeChunks({
       merchantId: membership.merchantId,
       forceReindex,
@@ -218,10 +323,10 @@ export async function reindexKnowledgeEmbeddingsAction(
     return { ok: true, result };
   } catch (err) {
     return {
-      error:
-        err instanceof Error
-          ? err.message
-          : "Unable to re-index knowledge embeddings.",
+      error: sanitizePublicActionError(
+        err,
+        "Unable to re-index knowledge embeddings."
+      ),
     };
   }
 }
@@ -237,6 +342,11 @@ export async function reassessReturnEvidenceAction(
 }> {
   try {
     const { viewer, membership } = await requireMerchantAccess();
+    enforceRateLimit({
+      key: `ai:vision_reassess:${membership.merchantId}`,
+      maxRequests: 20,
+      windowMs: 10 * 60 * 1000,
+    });
     const res = await reassessReturnEvidenceWithVision({
       merchantId: membership.merchantId,
       actorProfileId: viewer.userId,
@@ -253,10 +363,10 @@ export async function reassessReturnEvidenceAction(
     };
   } catch (err) {
     return {
-      error:
-        err instanceof Error
-          ? err.message
-          : "Unable to reassess return evidence.",
+      error: sanitizePublicActionError(
+        err,
+        "Unable to reassess return evidence."
+      ),
     };
   }
 }

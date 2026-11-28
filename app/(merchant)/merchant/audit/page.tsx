@@ -82,7 +82,13 @@ async function MerchantAuditContent() {
                         </div>
                         <div className="flex flex-wrap gap-1">
                           <Badge
-                            tone={s.executionMode === "ai" ? "accent" : "neutral"}
+                            tone={
+                              s.executionMode === "ai"
+                                ? "accent"
+                                : s.executionMode === "mock_test"
+                                  ? "warning"
+                                  : "neutral"
+                            }
                           >
                             {s.executionMode}
                           </Badge>

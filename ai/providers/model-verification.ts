@@ -3,7 +3,13 @@ import {
   getEmbeddingCandidateCredentials,
   getProviderCredentials,
 } from "@/lib/env/server";
-import type { AICapability, AIProviderId } from "@/ai/providers/capabilities";
+import {
+  isModelCompatibleWithCapability,
+  VERIFIED_DEFAULT_MODELS,
+  type AICapability,
+  type AIProviderId,
+} from "@/ai/providers/capabilities";
+import { sanitizeExternalErrorMessage } from "@/lib/security/error-sanitizer";
 
 export interface CatalogModelSummary {
   id: string;
@@ -40,10 +46,45 @@ const catalogCache = new Map<
   { expiresAtMs: number; result: ProviderCatalogCheck }
 >();
 
+const MODEL_FAILURE_COOLDOWN_MS = 120_000;
+const MODEL_NOT_FOUND_COOLDOWN_MS = 10 * 60 * 1000;
+
 const runtimeInferenceCache = new Map<AIProviderId, RuntimeInferenceStatus>();
+const modelCooldownCache = new Map<string, number>();
+
+function makeModelCooldownKey(provider: AIProviderId, modelId: string): string {
+  return `${provider}::${modelId}`;
+}
+
+export function isModelInFailureCooldown(
+  provider: AIProviderId,
+  modelId: string
+): boolean {
+  const expiresAt = modelCooldownCache.get(makeModelCooldownKey(provider, modelId));
+  if (!expiresAt) return false;
+  if (Date.now() >= expiresAt) {
+    modelCooldownCache.delete(makeModelCooldownKey(provider, modelId));
+    return false;
+  }
+  return true;
+}
 
 export function recordRuntimeInferenceResult(status: RuntimeInferenceStatus): void {
   runtimeInferenceCache.set(status.provider, status);
+  const key = makeModelCooldownKey(status.provider, status.modelId);
+  if (status.ok) {
+    modelCooldownCache.delete(key);
+  } else {
+    const isPermanent404 = Boolean(
+      status.error &&
+        /(404|not found|no longer available|does not exist)/i.test(status.error)
+    );
+    modelCooldownCache.set(
+      key,
+      Date.now() +
+        (isPermanent404 ? MODEL_NOT_FOUND_COOLDOWN_MS : MODEL_FAILURE_COOLDOWN_MS)
+    );
+  }
 }
 
 export function getRecordedInferenceStatuses(): RuntimeInferenceStatus[] {
@@ -53,6 +94,7 @@ export function getRecordedInferenceStatuses(): RuntimeInferenceStatus[] {
 export function resetModelVerificationCachesForTests(): void {
   catalogCache.clear();
   runtimeInferenceCache.clear();
+  modelCooldownCache.clear();
 }
 
 async function fetchWithTimeout(
@@ -83,7 +125,7 @@ async function fetchWithTimeout(
       ok: false,
       status: 0,
       json: null,
-      text: err instanceof Error ? err.message : String(err),
+      text: sanitizeExternalErrorMessage(err, "Network request timed out or failed."),
     };
   }
 }
@@ -149,7 +191,7 @@ export async function verifyProviderModelCatalog(
           : [];
         const isGen = methods.includes("generateContent");
         const isEmb = methods.includes("embedContent");
-        const isImageOrSpeechOnly = /(imagen|tts|veo|live|robotics)/i.test(id);
+        const isImageOrSpeechOnly = /(imagen|tts|veo|live|robotics|computer-use|image-generation|deep-research|transcribe|-image($|-))/i.test(id);
         modelsById.set(id, {
           id,
           supportsGeneration: isGen && !isImageOrSpeechOnly,
@@ -353,7 +395,181 @@ function extractErrorMessage(json: unknown, text: string, status: number): strin
     "error" in json &&
     typeof (json as { error?: { message?: unknown } }).error?.message === "string"
   ) {
-    return (json as { error: { message: string } }).error.message;
+    return sanitizeExternalErrorMessage(
+      (json as { error: { message: string } }).error.message,
+      `HTTP ${status}`
+    );
   }
-  return text || `HTTP ${status}`;
+  return sanitizeExternalErrorMessage(text || `HTTP ${status}`, `HTTP ${status}`);
+}
+
+const GOOGLE_GENERATION_PRIORITY = [
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-3.7-flash",
+  "gemini-3.6-flash",
+  "gemini-3.5-flash",
+  "gemini-3-flash-preview",
+  "gemini-3.1-pro-preview",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-pro",
+];
+
+const PREFERRED_CATALOG_FALLBACKS: Record<
+  AIProviderId,
+  Partial<Record<AICapability, string[]>>
+> = {
+  google: {
+    text: GOOGLE_GENERATION_PRIORITY,
+    vision: GOOGLE_GENERATION_PRIORITY,
+    structured_output: GOOGLE_GENERATION_PRIORITY,
+    tool_calling: GOOGLE_GENERATION_PRIORITY,
+    embeddings: ["gemini-embedding-001", "gemini-embedding-2", "text-embedding-004"],
+  },
+  openrouter: {
+    text: ["openai/gpt-4.1-mini", "openai/gpt-4o-mini", "google/gemini-2.5-flash"],
+    vision: ["openai/gpt-4.1-mini", "openai/gpt-4o-mini", "google/gemini-2.5-flash"],
+    structured_output: ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"],
+    tool_calling: ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"],
+  },
+  groq: {
+    text: ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "moonshotai/kimi-k2-instruct-0905"],
+    structured_output: ["llama-3.3-70b-versatile", "moonshotai/kimi-k2-instruct-0905", "openai/gpt-oss-120b"],
+    tool_calling: ["llama-3.3-70b-versatile", "moonshotai/kimi-k2-instruct-0905", "openai/gpt-oss-120b"],
+  },
+  openai: {
+    text: ["gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1"],
+    vision: ["gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1"],
+    structured_output: ["gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1"],
+    tool_calling: ["gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1"],
+    embeddings: ["text-embedding-3-small", "text-embedding-3-large"],
+  },
+};
+
+function collectCatalogVerifiedModels(
+  catalog: ProviderCatalogCheck,
+  capability: AICapability,
+  preferredModel?: string | null
+): string[] {
+  const verifiedIds: string[] = [];
+  const seen = new Set<string>();
+
+  const tryAdd = (candidateId: string | undefined | null) => {
+    const normalized = candidateId?.trim();
+    if (!normalized || seen.has(normalized)) return;
+    const staticCheck = isModelCompatibleWithCapability(
+      catalog.provider,
+      normalized,
+      capability
+    );
+    if (!staticCheck.compatible) return;
+    const catCheck = isCatalogModelSupportedForCapability(
+      catalog,
+      normalized,
+      capability
+    );
+    if (catCheck.verifiedPresent && catCheck.supported) {
+      seen.add(normalized);
+      verifiedIds.push(normalized);
+    }
+  };
+
+  const preferredOrder = [
+    preferredModel ?? catalog.configuredModel,
+    ...(PREFERRED_CATALOG_FALLBACKS[catalog.provider][capability] ?? []),
+    VERIFIED_DEFAULT_MODELS[catalog.provider][capability],
+  ];
+  for (const modelId of preferredOrder) {
+    tryAdd(modelId);
+  }
+  for (const candidateId of catalog.modelsById.keys()) {
+    tryAdd(candidateId);
+  }
+
+  // Deprioritize models that recently returned HTTP 404 / 503 / timeout while keeping them as tail fallbacks
+  const healthy: string[] = [];
+  const cooledDown: string[] = [];
+  for (const id of verifiedIds) {
+    if (isModelInFailureCooldown(catalog.provider, id)) {
+      cooledDown.push(id);
+    } else {
+      healthy.push(id);
+    }
+  }
+  return [...healthy, ...cooledDown];
+}
+
+/**
+ * Discovers the best catalog-verified model for a given provider and capability
+ * without trusting placeholder names from `.env.example`.
+ */
+export async function resolveCatalogVerifiedModelForProvider(
+  provider: AIProviderId,
+  capability: AICapability,
+  options?: { forceRefresh?: boolean; preferredModel?: string | null }
+): Promise<{
+  catalogOk: boolean;
+  verifiedModelId: string | null;
+  availableMatches: string[];
+  reason: string;
+}> {
+  const catalog = await verifyProviderModelCatalog(provider, {
+    forceRefresh: options?.forceRefresh,
+    configuredModelOverride: options?.preferredModel,
+  });
+
+  if (!catalog.ok) {
+    return {
+      catalogOk: false,
+      verifiedModelId: null,
+      availableMatches: [],
+      reason: catalog.error ?? `${provider} model catalog unavailable.`,
+    };
+  }
+
+  const verifiedMatches = collectCatalogVerifiedModels(
+    catalog,
+    capability,
+    options?.preferredModel
+  );
+  if (verifiedMatches.length > 0) {
+    return {
+      catalogOk: true,
+      verifiedModelId: verifiedMatches[0],
+      availableMatches: verifiedMatches.slice(0, 12),
+      reason: `Verified ${verifiedMatches[0]} against ${provider} live catalog for ${capability}.`,
+    };
+  }
+
+  return {
+    catalogOk: true,
+    verifiedModelId: null,
+    availableMatches: [],
+    reason: `No catalog model on ${provider} supports ${capability}.`,
+  };
+}
+
+/**
+ * Returns an ordered list of catalog-verified intra-provider models for a capability
+ * so runtime execution can fall back cleanly when one model quota/endpoint fails.
+ */
+export async function resolveCatalogVerifiedFallbackModelsForProvider(
+  provider: AIProviderId,
+  capability: AICapability,
+  options?: { forceRefresh?: boolean; preferredModel?: string | null; limit?: number }
+): Promise<string[]> {
+  const catalog = await verifyProviderModelCatalog(provider, {
+    forceRefresh: options?.forceRefresh,
+    configuredModelOverride: options?.preferredModel,
+  });
+  if (!catalog.ok) return [];
+
+  const limit = Math.max(1, options?.limit ?? 4);
+  return collectCatalogVerifiedModels(
+    catalog,
+    capability,
+    options?.preferredModel
+  ).slice(0, limit);
 }

@@ -5,10 +5,10 @@ RetainOS is implemented as a **modular monolith** inside `retain/` using Next.js
 
 ## Directory Map
 - `app/` — Route groups for Marketing (`(marketing)`), Auth (`(auth)`, `auth/`), Demo Storefront (`(storefront)`), Customer Portal (`(customer)`), Merchant Console (`(merchant)`), and JSON APIs (`api/`).
-- `features/` — Domain modules encapsulating business rules, deterministic engines, and DB orchestration (`authentication`, `merchants`, `customers`, `catalog`, `inventory`, `orders`, `returns`, `evidence`, `troubleshooting`, `exchanges`, `revenue-recovery`, `analytics`, `knowledge-base`).
+- `features/` — Domain modules encapsulating business rules, deterministic engines, and DB orchestration (`authentication`, `merchants`, `customers`, `catalog`, `inventory`, `orders`, `returns`, `evidence`, `troubleshooting`, `exchanges`, `revenue-recovery`, `analytics`, `knowledge-base` with pure normalization/Markdown chunking and full document CRUD lifecycle).
 - `db/` — Drizzle schema (`db/schema/`), Postgres.js client (`db/index.ts`), custom SQL (`db/sql/`), query helpers (`db/queries/`), and idempotent seed (`db/seed/`).
-- `lib/` — Cross-cutting infrastructure (`env/`, `supabase/`, `auth/`, `validation/`, `security/`, `utils/`).
-- `ai/` — Deferred AI provider abstractions, tool contracts, hybrid retrieval interfaces, prompts, and deterministic fallbacks.
+- `lib/` — Cross-cutting infrastructure (`env/` including isolated local E2E test harness `test-harness.ts`, `supabase/`, `auth/`, `validation/`, `security/`, `utils/`).
+- `ai/` — Vercel AI SDK v7 provider-independent execution layer (`ai/providers/`), canonical `(provider::modelId, dimensions)` vector indexing & hybrid RRF retrieval (`ai/retrieval/`), Zod-validated non-mutating read tools (`ai/tools/`), injection-hardened prompts (`ai/prompts/`), redacted session/tool telemetry (`ai/orchestration/`), evaluation scenarios (`ai/evaluation/`), and four intelligence engines (`ai/engines/`).
 - `components/` — Reusable UI primitives (`ui/`), shared navigation/states (`shared/`), and feature surfaces (`storefront/`, `customer/`, `merchant/`, `charts/`).
 
 ## Next.js 16 Runtime & Caching Model

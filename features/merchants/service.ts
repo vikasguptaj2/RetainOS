@@ -15,8 +15,6 @@ import {
   financialEvents,
   inventory,
   inventoryMovements,
-  knowledgeChunks,
-  knowledgeDocuments,
   merchantSettings,
   notifications,
   orders,
@@ -33,8 +31,11 @@ import {
 } from "@/db/schema";
 import {
   getMerchantKnowledgeIndexStats,
-  indexMerchantKnowledgeChunks,
 } from "@/ai/retrieval/indexing";
+import {
+  createKnowledgeDocument,
+  listMerchantKnowledgeDocuments,
+} from "@/features/knowledge-base/service";
 import { generateExchangeOffersForReturn } from "@/features/exchanges/service";
 import {
   assertValidReturnTransition,
@@ -774,22 +775,7 @@ export async function getMerchantPolicyAndKnowledge(merchantId: string) {
           )
         )
         .limit(1),
-      db
-        .select({
-          id: knowledgeDocuments.id,
-          productId: knowledgeDocuments.productId,
-          productName: products.name,
-          sourceType: knowledgeDocuments.sourceType,
-          title: knowledgeDocuments.title,
-          slug: knowledgeDocuments.slug,
-          content: knowledgeDocuments.content,
-          isPublished: knowledgeDocuments.isPublished,
-          updatedAt: knowledgeDocuments.updatedAt,
-        })
-        .from(knowledgeDocuments)
-        .leftJoin(products, eq(knowledgeDocuments.productId, products.id))
-        .where(eq(knowledgeDocuments.merchantId, merchantId))
-        .orderBy(desc(knowledgeDocuments.updatedAt)),
+      listMerchantKnowledgeDocuments(merchantId),
       db
         .select()
         .from(auditLogs)
@@ -886,73 +872,23 @@ export async function createMerchantKnowledgeDoc(params: {
     | "return_policy";
   title: string;
   content: string;
+  isPublished?: boolean;
+  chunkSizeChars?: number;
+  chunkOverlapChars?: number;
 }) {
-  const cleanTitle = params.title.trim();
-  const cleanContent = params.content.trim();
-  if (cleanTitle.length < 4 || cleanContent.length < 20) {
-    throw new AppError(
-      "VALIDATION_ERROR",
-      "Document title and body content must be descriptive."
-    );
-  }
-
-  const slug = `${cleanTitle
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "")}-${Date.now().toString().slice(-4)}`;
-
-  const paragraphs = cleanContent
-    .split(/\n{2,}/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-
-  const createdDocId = await db.transaction(async (tx) => {
-    const [doc] = await tx
-      .insert(knowledgeDocuments)
-      .values({
-        merchantId: params.merchantId,
-        productId: params.productId || null,
-        sourceType: params.sourceType,
-        title: cleanTitle,
-        slug,
-        content: cleanContent,
-        isPublished: true,
-      })
-      .returning();
-
-    const chunks = (paragraphs.length > 0 ? paragraphs : [cleanContent]).map(
-      (chunkText, idx) => ({
-        merchantId: params.merchantId,
-        documentId: doc.id,
-        productId: params.productId || null,
-        chunkIndex: idx,
-        heading: `${cleanTitle} — Section ${idx + 1}`,
-        content: chunkText,
-        tokenCount: Math.ceil(chunkText.split(/\s+/).length * 1.3),
-      })
-    );
-
-    await tx.insert(knowledgeChunks).values(chunks);
-
-    await tx.insert(auditLogs).values({
-      merchantId: params.merchantId,
-      actorProfileId: params.actorProfileId,
-      actorRole: "merchant",
-      action: "knowledge_doc.created",
-      entityType: "knowledge_document",
-      entityId: doc.id,
-    });
-
-    return doc.id;
-  });
-
-  // Best-effort pgvector embedding generation when embedding credentials are configured
-  const indexResult = await indexMerchantKnowledgeChunks({
+  return createKnowledgeDocument({
     merchantId: params.merchantId,
-    documentId: createdDocId,
-  }).catch(() => null);
-
-  return { documentId: createdDocId, indexResult };
+    actorProfileId: params.actorProfileId,
+    rawInput: {
+      productId: params.productId,
+      sourceType: params.sourceType,
+      title: params.title,
+      content: params.content,
+      isPublished: params.isPublished ?? true,
+      chunkSizeChars: params.chunkSizeChars,
+      chunkOverlapChars: params.chunkOverlapChars,
+    },
+  });
 }
 
 
@@ -1200,9 +1136,11 @@ export async function listMerchantAISessions(merchantId: string) {
     executionMode:
       typeof s.inputSummaryJson?.executionMode === "string"
         ? s.inputSummaryJson.executionMode
-        : s.provider === "deterministic"
-          ? "deterministic"
-          : "ai",
+        : s.provider.startsWith("mock:")
+          ? "mock_test"
+          : s.provider === "deterministic"
+            ? "deterministic"
+            : "ai",
     fallbackReason:
       typeof s.inputSummaryJson?.fallbackReason === "string"
         ? s.inputSummaryJson.fallbackReason

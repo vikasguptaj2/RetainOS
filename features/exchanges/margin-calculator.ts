@@ -64,6 +64,7 @@ export function evaluateExchangeCandidates(params: {
   candidates: ExchangeCandidateInput[];
   policy: ExchangePolicyBounds;
   maxOffers?: number;
+  preferredMaxDeltaCents?: number | null;
 }): EvaluatedExchangeOffer[] {
   const { source, candidates, policy } = params;
   const maxOffers = params.maxOffers ?? 4;
@@ -74,11 +75,17 @@ export function evaluateExchangeCandidates(params: {
   const estimatedFulfillmentCostCents =
     policy.estimatedHandlingCostCents +
     Math.round(policy.estimatedReturnShippingCents / 2);
+  const allowsIdenticalReplacement = [
+    "damaged",
+    "defective",
+    "wrong_item",
+  ].includes(source.reason);
 
   const scored: EvaluatedExchangeOffer[] = [];
 
   for (const candidate of candidates) {
-    if (candidate.variantId === source.returnedVariantId) continue;
+    const isSameVariant = candidate.variantId === source.returnedVariantId;
+    if (isSameVariant && !allowsIdenticalReplacement) continue;
     if (candidate.availableStock < source.quantity) continue;
 
     const sameProduct = candidate.productId === source.returnedProductId;
@@ -86,9 +93,14 @@ export function evaluateExchangeCandidates(params: {
       Boolean(source.returnedCompatibilityGroup) &&
       candidate.compatibilityGroup === source.returnedCompatibilityGroup;
     const sameCategory = candidate.categoryId === source.returnedCategoryId;
+    const hasConflictingCompatGroups =
+      Boolean(source.returnedCompatibilityGroup) &&
+      Boolean(candidate.compatibilityGroup) &&
+      candidate.compatibilityGroup !== source.returnedCompatibilityGroup;
 
-    // Require at least product, compatibility, or category match so unrelated items aren't suggested
+    // Require product match, matching compatibility group, or category alignment without conflicting technical groups
     if (!sameProduct && !sameCompatGroup && !sameCategory) continue;
+    if (!sameProduct && !sameCompatGroup && hasConflictingCompatGroups) continue;
 
     const offeredVariantPriceCents = candidate.priceCents * source.quantity;
     const estimatedReplacementCostCents = candidate.costCents * source.quantity;
@@ -139,7 +151,13 @@ export function evaluateExchangeCandidates(params: {
     let relevanceScore = 10;
     let offerReason = `In-stock alternative in the same category`;
 
-    if (sameProduct) {
+    if (isSameVariant) {
+      relevanceScore += 75;
+      offerReason =
+        netPriceDifferenceCents === 0
+          ? `Exact identical-SKU replacement ($0.00 difference)`
+          : `Identical-SKU replacement (${candidate.variantTitle})`;
+    } else if (sameProduct) {
       relevanceScore += source.reason === "size_fit" ? 65 : 50;
       offerReason =
         source.reason === "size_fit"
@@ -163,6 +181,10 @@ export function evaluateExchangeCandidates(params: {
     }
     if (netPriceDifferenceCents === 0) {
       relevanceScore += 8;
+    }
+    if (typeof params.preferredMaxDeltaCents === "number") {
+      relevanceScore +=
+        netPriceDifferenceCents <= params.preferredMaxDeltaCents ? 15 : -10;
     }
 
     scored.push({

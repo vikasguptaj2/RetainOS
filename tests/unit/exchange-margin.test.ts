@@ -107,4 +107,105 @@ describe("margin-aware exchange engine", () => {
 
     expect(offers).toHaveLength(0);
   });
+
+  it("permits identical-SKU exact replacement for damaged/defective/wrong_item reasons while disallowing on size_fit", () => {
+    const defectiveOffers = evaluateExchangeCandidates({
+      source: {
+        returnedVariantId: "v-buds",
+        returnedProductId: "p-buds",
+        returnedCategoryId: "cat-audio",
+        returnedCompatibilityGroup: "pulsebuds-anc",
+        returnedUnitPriceCents: 12900,
+        quantity: 1,
+        reason: "defective",
+      },
+      policy: basePolicy,
+      candidates: [
+        {
+          variantId: "v-buds",
+          productId: "p-buds",
+          categoryId: "cat-audio",
+          sku: "AP-BUDS-PRO-BLK",
+          productName: "PulseBuds Pro ANC",
+          variantTitle: "Obsidian Black",
+          compatibilityGroup: "pulsebuds-anc",
+          priceCents: 12900,
+          costCents: 4200,
+          availableStock: 9,
+          averageRating: 4.8,
+          imageUrl: "/buds.svg",
+        },
+      ],
+    });
+
+    expect(defectiveOffers).toHaveLength(1);
+    expect(defectiveOffers[0].variantId).toBe("v-buds");
+    expect(defectiveOffers[0].netPriceDifferenceCents).toBe(0);
+    expect(defectiveOffers[0].discountCents).toBe(0);
+    expect(defectiveOffers[0].offerReason).toContain("identical-SKU replacement");
+
+    const sizeFitOffers = evaluateExchangeCandidates({
+      source: {
+        returnedVariantId: "v-buds",
+        returnedProductId: "p-buds",
+        returnedCategoryId: "cat-audio",
+        returnedCompatibilityGroup: "pulsebuds-anc",
+        returnedUnitPriceCents: 12900,
+        quantity: 1,
+        reason: "size_fit",
+      },
+      policy: basePolicy,
+      candidates: [
+        {
+          variantId: "v-buds",
+          productId: "p-buds",
+          categoryId: "cat-audio",
+          sku: "AP-BUDS-PRO-BLK",
+          productName: "PulseBuds Pro ANC",
+          variantTitle: "Obsidian Black",
+          compatibilityGroup: "pulsebuds-anc",
+          priceCents: 12900,
+          costCents: 4200,
+          availableStock: 9,
+          averageRating: 4.8,
+          imageUrl: "/buds.svg",
+        },
+      ],
+    });
+
+    expect(sizeFitOffers).toHaveLength(0);
+  });
+
+  it("blocks category-only swaps when candidate compatibilityGroup conflicts with returned item", () => {
+    const offers = evaluateExchangeCandidates({
+      source: {
+        returnedVariantId: "v-charger-65w",
+        returnedProductId: "p-charger-65w",
+        returnedCategoryId: "cat-accessories",
+        returnedCompatibilityGroup: "usb-c-power",
+        returnedUnitPriceCents: 4900,
+        quantity: 1,
+        reason: "compatibility",
+      },
+      policy: basePolicy,
+      candidates: [
+        {
+          variantId: "v-unrelated-webcam",
+          productId: "p-webcam",
+          categoryId: "cat-accessories",
+          sku: "AP-CAM-4K",
+          productName: "DeskCam 4K",
+          variantTitle: "Black",
+          compatibilityGroup: "desk-optics",
+          priceCents: 8900,
+          costCents: 2900,
+          availableStock: 15,
+          averageRating: 4.9,
+          imageUrl: "/cam.svg",
+        },
+      ],
+    });
+
+    expect(offers).toHaveLength(0);
+  });
 });

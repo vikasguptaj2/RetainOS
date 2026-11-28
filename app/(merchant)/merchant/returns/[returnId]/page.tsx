@@ -423,9 +423,11 @@ async function MerchantReturnDetailContent({
                   const executionMode =
                     typeof session.inputSummaryJson?.executionMode === "string"
                       ? session.inputSummaryJson.executionMode
-                      : session.provider === "deterministic"
-                        ? "deterministic"
-                        : "ai";
+                      : session.provider.startsWith("mock:")
+                        ? "mock_test"
+                        : session.provider === "deterministic"
+                          ? "deterministic"
+                          : "ai";
                   const fallbackReason =
                     typeof session.inputSummaryJson?.fallbackReason === "string"
                       ? session.inputSummaryJson.fallbackReason
@@ -442,7 +444,13 @@ async function MerchantReturnDetailContent({
                             {session.engineName}
                           </span>
                           <Badge
-                            tone={executionMode === "ai" ? "accent" : "neutral"}
+                            tone={
+                              executionMode === "ai"
+                                ? "accent"
+                                : executionMode === "mock_test"
+                                  ? "warning"
+                                  : "neutral"
+                            }
                           >
                             mode: {executionMode}
                           </Badge>

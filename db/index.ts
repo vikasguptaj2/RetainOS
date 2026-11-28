@@ -14,11 +14,13 @@ function getPgClient() {
   }
 
   const { DATABASE_URL } = getServerEnv();
+  const isVercel = Boolean(process.env.VERCEL);
   const client = postgres(DATABASE_URL, {
-    // Transaction pooler compatibility (PgBouncer / Supabase Supavisor)
+    // Transaction pooler compatibility (PgBouncer / Supabase Supavisor port 6543)
     prepare: false,
-    max: process.env.NODE_ENV === "production" ? 5 : 10,
+    max: isVercel ? 3 : process.env.NODE_ENV === "production" ? 5 : 10,
     idle_timeout: 20,
+    max_lifetime: 60 * 30,
     connect_timeout: 15,
   });
 

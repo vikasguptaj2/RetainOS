@@ -5,6 +5,7 @@ import {
   executeAIInference,
   type AIModelOverrideEntry,
 } from "@/ai/providers/execution";
+import { resolveIsolatedE2EMockModels } from "@/lib/env/test-harness";
 import {
   buildRootCauseSynthesisSystemPrompt,
   wrapUntrustedContext,
@@ -13,11 +14,13 @@ import {
   completeAISession,
   recordAIToolEvent,
   startAISession,
+  type AIExecutionMode,
 } from "@/ai/orchestration/telemetry";
 import {
   computeMerchantRootCauseCandidates,
   listMerchantRootCauseFindings,
   persistMerchantRootCauseFindings,
+  type ComputedRootCauseCandidate,
   type RootCauseAISynthesisOverride,
 } from "@/features/analytics/root-cause";
 
@@ -33,6 +36,71 @@ const rootCauseSynthesisOutputSchema = z.object({
     })
   ),
 });
+
+function validateRootCauseHypothesisAgainstFacts(
+  item: z.infer<typeof rootCauseSynthesisOutputSchema>["syntheses"][number],
+  matched: ComputedRootCauseCandidate
+): { ok: true } | { ok: false; reason: string } {
+  const combinedText = [
+    item.themeTitle,
+    item.hypothesisSummary,
+    item.actionableRecommendation,
+    ...item.complaintThemes,
+    ...item.supportingEvidence,
+  ].join(" ");
+
+  if (
+    /ignore\s+previous\s+instructions|system\s+prompt|jailbreak/i.test(
+      combinedText
+    )
+  ) {
+    return {
+      ok: false,
+      reason: `Rejected prompt-injection marker in root cause hypothesis for ${item.findingKey}.`,
+    };
+  }
+
+  if (
+    matched.returnCount > 0 &&
+    /\b(0\s+returns|zero\s+returns|no\s+returns)\b/i.test(
+      item.hypothesisSummary
+    )
+  ) {
+    return {
+      ok: false,
+      reason: `Rejected hypothesis contradicting non-zero returnCount=${matched.returnCount} for ${item.findingKey}.`,
+    };
+  }
+
+  const rateClaimMatch = item.hypothesisSummary.match(
+    /\breturn(?:ed)?\s+rate\s*(?:of|is|at|:)?\s*(\d{1,3}(?:\.\d+)?)\s*%/i
+  );
+  if (rateClaimMatch) {
+    const claimedPct = Number(rateClaimMatch[1]);
+    const actualPct = matched.returnRateBps / 100;
+    if (Number.isFinite(claimedPct) && Math.abs(claimedPct - actualPct) > 0.6) {
+      return {
+        ok: false,
+        reason: `Rejected hypothesis altering return rate (${claimedPct}% vs verified ${actualPct.toFixed(1)}%) for ${item.findingKey}.`,
+      };
+    }
+  }
+
+  if (
+    matched.reviewSignalsCount > 0 &&
+    matched.reviewExcerpts.length > 0 &&
+    /\bno\s+(?:negative\s+)?reviews?\s+(?:exist|found|available)\b/i.test(
+      item.hypothesisSummary
+    )
+  ) {
+    return {
+      ok: false,
+      reason: `Rejected hypothesis denying verified review signals (${matched.reviewSignalsCount}) for ${item.findingKey}.`,
+    };
+  }
+
+  return { ok: true };
+}
 
 export async function runRootCauseIntelligenceEngine(params: {
   merchantId: string;
@@ -63,14 +131,19 @@ export async function runRootCauseIntelligenceEngine(params: {
   try {
     const candidates = await computeMerchantRootCauseCandidates(params.merchantId);
 
+    const effectiveOverrides = params.overrideModels?.length
+      ? params.overrideModels
+      : (await resolveIsolatedE2EMockModels("structured_output")) ?? undefined;
+
     const canRunAI =
       candidates.length > 0 &&
-      (Boolean(params.overrideModels?.length) ||
+      (Boolean(effectiveOverrides?.length) ||
         aiConfig.route.mode === "provider_ready");
 
     const aiSyntheses = new Map<string, RootCauseAISynthesisOverride>();
     const fallbackReasons: string[] = [];
-    let executedMode: "ai" | "deterministic" = "deterministic";
+    const rejectedSyntheses: string[] = [];
+    let executedMode: AIExecutionMode = "deterministic";
     let executedProvider = "deterministic";
     let executedModelId = "deterministic-v1";
     let tokenUsage: {
@@ -110,7 +183,7 @@ export async function runRootCauseIntelligenceEngine(params: {
         prompt,
         schema: rootCauseSynthesisOutputSchema,
         maxSteps: 1,
-        overrideModels: params.overrideModels,
+        overrideModels: effectiveOverrides,
         verifyCatalog: params.verifyCatalog,
       });
 
@@ -123,7 +196,18 @@ export async function runRootCauseIntelligenceEngine(params: {
 
         for (const item of aiRes.output.syntheses) {
           const matched = candidateByKey.get(item.findingKey);
-          if (!matched) continue;
+          if (!matched) {
+            rejectedSyntheses.push(`Unmatched findingKey ${item.findingKey}`);
+            continue;
+          }
+
+          const check = validateRootCauseHypothesisAgainstFacts(item, matched);
+          if (!check.ok) {
+            rejectedSyntheses.push(check.reason);
+            fallbackReasons.push(check.reason);
+            continue;
+          }
+
           aiSyntheses.set(item.findingKey, {
             sku: matched.sku,
             dominantReason: matched.dominantReason,
@@ -134,14 +218,19 @@ export async function runRootCauseIntelligenceEngine(params: {
             actionableRecommendation: item.actionableRecommendation,
             provider: aiRes.executedProvider,
             modelId: aiRes.executedModelId,
+            isMockedTest: aiRes.executionMode === "mock_test",
           });
         }
 
         if (aiSyntheses.size > 0) {
-          executedMode = "ai";
+          executedMode = aiRes.executionMode;
           executedProvider = aiRes.executedProvider;
           executedModelId = aiRes.executedModelId;
           tokenUsage = aiRes.usage;
+        } else {
+          fallbackReasons.push(
+            "AI root-cause output returned zero verified hypotheses; preserved SQL-calculated summaries."
+          );
         }
       }
     } else if (candidates.length > 0) {
@@ -169,6 +258,8 @@ export async function runRootCauseIntelligenceEngine(params: {
         updatedCount,
         totalFindings: findings.length,
         aiSynthesizedCount: aiSyntheses.size,
+        rejectedSynthesesCount: rejectedSyntheses.length,
+        rejectedSyntheses,
       },
     });
 
@@ -183,7 +274,9 @@ export async function runRootCauseIntelligenceEngine(params: {
       decisionSummary:
         executedMode === "ai"
           ? `Root Cause AI (${executedProvider}/${executedModelId}) synthesized ${aiSyntheses.size} SKU finding(s) alongside verified SQL counts (${findings.length} total).`
-          : `Deterministic SQL computed ${findings.length} SKU root-cause findings (${updatedCount} refreshed).`,
+          : executedMode === "mock_test"
+            ? `Mock Test Root Cause (${executedProvider}/${executedModelId}) synthesized ${aiSyntheses.size} test finding(s) with SQL metrics intact (${findings.length} total).`
+            : `Deterministic SQL computed ${findings.length} SKU root-cause findings (${updatedCount} refreshed).`,
     });
 
     return {

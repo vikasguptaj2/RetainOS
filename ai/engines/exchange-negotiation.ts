@@ -8,6 +8,8 @@ import {
   executeAIInference,
   type AIModelOverrideEntry,
 } from "@/ai/providers/execution";
+import { resolveIsolatedE2EMockModels } from "@/lib/env/test-harness";
+import type { EmbeddingOverrideModel } from "@/ai/retrieval/embeddings";
 import {
   buildExchangeNegotiationSystemPrompt,
   wrapUntrustedContext,
@@ -16,6 +18,7 @@ import {
   completeAISession,
   recordAIToolEvent,
   startAISession,
+  type AIExecutionMode,
 } from "@/ai/orchestration/telemetry";
 import { createAuthorizedReadTools } from "@/ai/tools/executors";
 import {
@@ -39,6 +42,89 @@ const exchangeNegotiationOutputSchema = z.object({
     .max(4),
 });
 
+interface ExtractedExchangeIntent {
+  budgetSensitivity: "even_or_cheaper" | "upgrade_open" | "flexible";
+  mentionsSizeFit: boolean;
+  mentionsDefectOrDamage: boolean;
+}
+
+function extractCustomerExchangeIntent(
+  customerNote?: string | null
+): ExtractedExchangeIntent {
+  const note = (customerNote ?? "").trim();
+  const budgetSensitivity: ExtractedExchangeIntent["budgetSensitivity"] =
+    /\b(no\s+extra\s+cost|even\s+swap|zero\s+cost|no\s+upcharge|without\s+paying\s+more|same\s+price|no\s+additional\s+charge|cheaper)\b/i.test(
+      note
+    )
+      ? "even_or_cheaper"
+      : /\b(upgrade|higher\s+watt|higher\s+spec|pro|100w|better\s+model)\b/i.test(
+            note
+          )
+        ? "upgrade_open"
+        : "flexible";
+
+  return {
+    budgetSensitivity,
+    mentionsSizeFit: /\b(size|too\s+small|too\s+large|tight|loose|fit)\b/i.test(
+      note
+    ),
+    mentionsDefectOrDamage:
+      /\b(broken|cracked|damaged|defective|dead|wrong\s+item|stopped\s+working)\b/i.test(
+        note
+      ),
+  };
+}
+
+function validateExchangeSelectionExplanation(
+  explanation: string,
+  offer: EvaluatedExchangeOffer
+): { ok: true } | { ok: false; reason: string } {
+  const trimmed = explanation.trim();
+  if (
+    /ignore\s+previous\s+instructions|system\s+prompt|free\s+for\s+\$0|100%\s+discount/i.test(
+      trimmed
+    )
+  ) {
+    return {
+      ok: false,
+      reason: `Rejected untrusted prompt-injection echo in explanation for SKU ${offer.sku}.`,
+    };
+  }
+
+  if (
+    offer.netPriceDifferenceCents > 0 &&
+    /\b(no\s+extra\s+cost|no\s+additional\s+charge|free\s+upgrade|\$0\.00\s+difference|zero\s+price\s+difference|even\s+exchange\s+at\s+no\s+charge)\b/i.test(
+      trimmed
+    )
+  ) {
+    return {
+      ok: false,
+      reason: `Rejected contradictory $0/free claim for SKU ${offer.sku} (+${offer.netPriceDifferenceCents}c delta).`,
+    };
+  }
+
+  if (
+    offer.discountCents === 0 &&
+    /\b(\d{1,3}%\s*(?:off|discount)|100%\s*off|complimentary\s+discount)\b/i.test(
+      trimmed
+    )
+  ) {
+    return {
+      ok: false,
+      reason: `Rejected unapproved discount claim for SKU ${offer.sku} (discountCents=0).`,
+    };
+  }
+
+  if (/\b(cogs|wholesale\s+cost|projectedMarginBps)\b/i.test(trimmed)) {
+    return {
+      ok: false,
+      reason: `Rejected internal cost leakage in explanation for SKU ${offer.sku}.`,
+    };
+  }
+
+  return { ok: true };
+}
+
 export async function runExchangeRecommendationEngine(params: {
   merchantId: string;
   returnRequestId: string;
@@ -48,13 +134,14 @@ export async function runExchangeRecommendationEngine(params: {
   candidates: ExchangeCandidateInput[];
   policy: ExchangePolicyBounds;
   overrideModels?: AIModelOverrideEntry[];
+  overrideEmbeddingModel?: EmbeddingOverrideModel;
   verifyCatalog?: boolean;
 }): Promise<{
   sessionId: string;
   offers: EvaluatedExchangeOffer[];
   guidanceSummary: string;
   executionMeta: {
-    executionMode: "ai" | "deterministic";
+    executionMode: AIExecutionMode;
     executedProvider: string;
     executedModelId: string;
     fallbackReasons: string[];
@@ -68,6 +155,7 @@ export async function runExchangeRecommendationEngine(params: {
 }> {
   const aiConfig = resolveAICapability("tool_calling");
   const systemPrompt = buildExchangeNegotiationSystemPrompt();
+  const intent = extractCustomerExchangeIntent(params.customerNote);
 
   const session = await startAISession({
     merchantId: params.merchantId,
@@ -86,6 +174,7 @@ export async function runExchangeRecommendationEngine(params: {
       reason: params.source.reason,
       candidatePoolSize: params.candidates.length,
       minMarginBps: params.policy.minExchangeMarginBps,
+      budgetSensitivity: intent.budgetSensitivity,
       promptSize: systemPrompt.length,
     },
   });
@@ -98,6 +187,8 @@ export async function runExchangeRecommendationEngine(params: {
       candidates: params.candidates,
       policy: params.policy,
       maxOffers: 8,
+      preferredMaxDeltaCents:
+        intent.budgetSensitivity === "even_or_cheaper" ? 0 : null,
     });
 
     await recordAIToolEvent({
@@ -144,12 +235,16 @@ export async function runExchangeRecommendationEngine(params: {
       };
     }
 
+    const effectiveOverrides = params.overrideModels?.length
+      ? params.overrideModels
+      : (await resolveIsolatedE2EMockModels("tool_calling")) ?? undefined;
+
     const canRunAI =
-      Boolean(params.overrideModels?.length) ||
+      Boolean(effectiveOverrides?.length) ||
       aiConfig.route.mode === "provider_ready";
 
     const fallbackReasons: string[] = [];
-    let executedMode: "ai" | "deterministic" = "deterministic";
+    let executedMode: AIExecutionMode = "deterministic";
     let executedProvider = "deterministic";
     let executedModelId = "deterministic-v1";
     let tokenUsage: {
@@ -195,6 +290,7 @@ export async function runExchangeRecommendationEngine(params: {
       const prompt = [
         `Evaluate the pre-vetted in-stock replacement candidates for return ${params.returnRequestId}.`,
         `Returned reason: ${params.source.reason} (quantity=${params.source.quantity}, originalCreditCents=${params.source.returnedUnitPriceCents * params.source.quantity})`,
+        `Extracted intent hints: budgetSensitivity=${intent.budgetSensitivity}, mentionsSizeFit=${String(intent.mentionsSizeFit)}, mentionsDefectOrDamage=${String(intent.mentionsDefectOrDamage)}`,
         wrapUntrustedContext(
           "customer_return_note",
           params.customerNote?.trim() || "No extra customer note provided."
@@ -212,8 +308,9 @@ export async function runExchangeRecommendationEngine(params: {
         "",
         "Instructions:",
         "- Rank up to 4 candidates using ONLY the exact `variantId` values listed in `vetted_exchange_candidates`.",
-        "- You may optionally inspect `retrieveProductReviews`, `getInventory`, or `retrieveKnowledge` before ranking.",
-        "- Never invent new SKUs, custom prices, extra discounts, or COGS values.",
+        "- Stock, pricing, and policy margins in `vetted_exchange_candidates` are already verified server-side; make at most 1 brief read-tool call round only if extra review/manual context is genuinely missing, and never re-call a tool after `found=false` or `count=0`.",
+        "- Never invent new SKUs, custom prices, extra discounts, zero-cost claims on upgrades, or COGS values.",
+        "- Respect customer budget sensitivity (`even_or_cheaper` prefers options with customerDeltaCents <= 0 when available).",
         "- Explain clearly why each ranked option resolves the customer's return issue while keeping explicit customer confirmation and refund rights clear.",
       ].join("\n");
 
@@ -222,6 +319,7 @@ export async function runExchangeRecommendationEngine(params: {
         customerId: params.customerId ?? null,
         returnRequestId: params.returnRequestId,
         session,
+        overrideEmbeddingModel: params.overrideEmbeddingModel,
         exchangePool: {
           source: params.source,
           candidates: params.candidates,
@@ -243,18 +341,21 @@ export async function runExchangeRecommendationEngine(params: {
         prompt,
         schema: exchangeNegotiationOutputSchema,
         tools: negotiationTools,
-        overrideModels: params.overrideModels,
+        maxSteps: 3,
+        timeoutMs: 20_000,
+        overrideModels: effectiveOverrides,
         verifyCatalog: params.verifyCatalog,
       });
 
       // Fallback gracefully to schema-only structured ranking if combined tools + jsonSchema is unsupported
-      if (!aiRes.ok && !params.overrideModels?.length) {
+      if (!aiRes.ok && !effectiveOverrides?.length) {
         aiRes = await executeAIInference({
           capability: "structured_output",
           system: systemPrompt,
           prompt,
           schema: exchangeNegotiationOutputSchema,
           maxSteps: 1,
+          timeoutMs: 12_000,
           verifyCatalog: params.verifyCatalog,
         });
       }
@@ -267,14 +368,30 @@ export async function runExchangeRecommendationEngine(params: {
         );
         const chosen: EvaluatedExchangeOffer[] = [];
         const usedIds = new Set<string>();
+        let acceptedAIPicksCount = 0;
 
         for (const pick of aiRes.output.rankedSelections) {
           if (usedIds.has(pick.variantId)) continue;
           const approved = vettedByVariant.get(pick.variantId);
           // Reject any invented or prompt-injected variant IDs outside server-vetted pool
-          if (!approved) continue;
+          if (!approved) {
+            fallbackReasons.push(
+              `Rejected non-vetted AI variant pick ${pick.variantId}.`
+            );
+            continue;
+          }
+
+          const check = validateExchangeSelectionExplanation(
+            pick.customerExplanation,
+            approved
+          );
+          if (!check.ok) {
+            fallbackReasons.push(check.reason);
+            continue;
+          }
 
           usedIds.add(approved.variantId);
+          acceptedAIPicksCount += 1;
           chosen.push({
             ...approved,
             offerReason: `${pick.customerExplanation.trim()} (${approved.offerReason})`.slice(
@@ -285,24 +402,28 @@ export async function runExchangeRecommendationEngine(params: {
           if (chosen.length >= 4) break;
         }
 
-        // Fill up to 4 with remaining highest-scoring vetted offers so strong candidates aren't lost
-        for (const candidate of vettedOffers) {
-          if (chosen.length >= 4) break;
-          if (usedIds.has(candidate.variantId)) continue;
-          usedIds.add(candidate.variantId);
-          chosen.push(candidate);
-        }
+        if (acceptedAIPicksCount > 0) {
+          // Fill remaining slots up to 4 with vetted deterministic picks so strong candidates aren't lost
+          for (const candidate of vettedOffers) {
+            if (chosen.length >= 4) break;
+            if (usedIds.has(candidate.variantId)) continue;
+            usedIds.add(candidate.variantId);
+            chosen.push(candidate);
+          }
 
-        if (chosen.length > 0) {
           finalOffers = chosen.map((offer, idx) => ({
             ...offer,
             offerRank: idx + 1,
           }));
           guidanceSummary = aiRes.output.guidanceSummary;
-          executedMode = "ai";
+          executedMode = aiRes.executionMode;
           executedProvider = aiRes.executedProvider;
           executedModelId = aiRes.executedModelId;
           tokenUsage = aiRes.usage;
+        } else {
+          fallbackReasons.push(
+            "AI exchange output produced zero valid non-contradictory vetted picks; retained deterministic offers."
+          );
         }
       }
     } else {
@@ -320,7 +441,9 @@ export async function runExchangeRecommendationEngine(params: {
       decisionSummary:
         executedMode === "ai"
           ? `Agentic Exchange (${executedProvider}/${executedModelId}): ${guidanceSummary}`
-          : guidanceSummary,
+          : executedMode === "mock_test"
+            ? `Mock Test Exchange (${executedProvider}/${executedModelId}): ${guidanceSummary}`
+            : guidanceSummary,
     });
 
     return {

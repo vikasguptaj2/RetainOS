@@ -137,6 +137,7 @@ export function RootCausePanel({
                     actionableRecommendation?: string;
                     provider?: string;
                     modelId?: string;
+                    isMockedTest?: boolean;
                   })
                 : null;
 
@@ -157,14 +158,18 @@ export function RootCausePanel({
                       </Badge>
                       <Badge
                         tone={
-                          finding.sourceMode === "deterministic"
-                            ? "neutral"
-                            : "accent"
+                          finding.sourceMode === "ai"
+                            ? "accent"
+                            : aiHypothesis?.isMockedTest
+                              ? "warning"
+                              : "neutral"
                         }
                       >
-                        {finding.sourceMode === "deterministic"
-                          ? "SQL Calculated Only"
-                          : `AI Synthesis${aiHypothesis?.provider ? ` (${aiHypothesis.provider})` : ""}`}
+                        {finding.sourceMode === "ai"
+                          ? `AI Synthesis${aiHypothesis?.provider ? ` (${aiHypothesis.provider})` : ""}`
+                          : aiHypothesis?.isMockedTest
+                            ? "Mock Test Hypothesis"
+                            : "SQL Calculated Only"}
                       </Badge>
                     </div>
                     <p className="text-xs text-muted-foreground">

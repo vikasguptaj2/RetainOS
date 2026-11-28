@@ -1115,4 +1115,120 @@ export const SEED_KNOWLEDGE_DOCS: SeedKnowledgeDocSpec[] = [
       },
     ],
   },
+  {
+    merchantKey: "apexpulse",
+    productSlug: "pulsebuds-pro-anc",
+    sourceType: "manual",
+    slug: "pulsebuds-pro-demo-product-manual",
+    title: "[Demo Manual] PulseBuds Pro ANC — Specifications, Pairing & Audio Diagnostics",
+    content:
+      "Synthetic RetainOS demonstration product manual for PulseBuds Pro ANC Earbuds. Covers LED status meanings, Bluetooth 5.4 multipoint pairing, ear tip seal fit check, IPX5 moisture drying precautions, and firmware power-cycle steps.",
+    chunks: [
+      {
+        heading: "[Demo Manual] LED Indicators & Case Battery Verification",
+        content:
+          "When seated in the charging case with pogo protective films removed, a solid amber LED indicates case charging below 80%, breathing green indicates 80–99%, and solid green indicates full charge. If zero LED response appears after plugging in a USB-C cable, try a 5V/1A–3A adapter for 15 minutes to wake deep-sleep cells.",
+      },
+      {
+        heading: "[Demo Manual] Multipoint Bluetooth 5.4 Switching & Audio Stutter Fix",
+        content:
+          "PulseBuds Pro maintains two active Bluetooth connections. If audio stutters or drops between laptop and phone during video calls, disable simultaneous Bluetooth LE audio on secondary handhelds or hold both stems for 3 seconds to cycle active host priority.",
+      },
+    ],
+  },
+  {
+    merchantKey: "apexpulse",
+    productSlug: "pulsebuds-pro-anc",
+    sourceType: "review_digest",
+    slug: "pulsebuds-pro-demo-review-digest",
+    title: "[Demo Content] PulseBuds Pro ANC — Verified Buyer Insights & Setup Notes",
+    content:
+      "Synthetic demonstration digest summarizing verified buyer reviews for PulseBuds Pro ANC. First-time owners report that removing the clear copper-contact sticker and switching to medium/large silicone tips immediately resolves right-bud no-charge and weak ANC seal reports.",
+    chunks: [
+      {
+        heading: "[Demo Review Digest] Common First-Week Setup Pitfalls",
+        content:
+          "Across demo buyer feedback, 2-star to 3-star complaints stem mainly from protective transparent films left on copper pogo contacts or default small ear tips reducing low-frequency ANC attenuation. Wipe pins and test M/L ear tips before assuming hardware failure.",
+      },
+    ],
+  },
+  {
+    merchantKey: "apexpulse",
+    productSlug: "voltcore-65w-slim",
+    sourceType: "faq",
+    slug: "voltcore-65w-demo-faq-wattage-matrix",
+    title: "[Demo FAQ] VoltCore 65W GaN — Laptop Wattage & Cable Compatibility FAQ",
+    content:
+      "Synthetic RetainOS demonstration FAQ clarifying laptop compatibility for VoltCore 65W Slim vs 100W and 140W GaN models. Explains e-marked 5A cable requirements and expected thermal behavior under continuous charging.",
+    chunks: [
+      {
+        heading: "[Demo FAQ] Why 16-inch Laptops Show Slow Charger on 65W",
+        content:
+          "Ultrabooks (13-inch) draw 35W–60W peak and charge at full rate on VoltCore 65W. Heavy 15-inch and 16-inch workstation laptops require USB-C PD 3.1 100W or 140W EPR profiles to avoid battery drain during sustained builds; swapping to VoltCore 100W Dual or 140W Pro resolves this immediately.",
+      },
+      {
+        heading: "[Demo FAQ] Thermal Safety & Resetting Over-Current Protection",
+        content:
+          "VoltCore GaN adapters include automatic thermal and over-current latch protection. Unplug all USB-C cables from both the wall and devices for 30 seconds to reset tripped protection after a surge or shorted third-party cable.",
+      },
+    ],
+  },
+  {
+    merchantKey: "apexpulse",
+    productSlug: "keycraft-75-mechanical",
+    sourceType: "manual",
+    slug: "keycraft-75-demo-manual-wireless-switch-guide",
+    title: "[Demo Manual] KeyCraft 75% Mechanical Keyboard — Connectivity, Mac/Win Switch & Swap Guide",
+    content:
+      "Synthetic RetainOS demonstration manual covering wired USB-C, 2.4GHz USB receiver, and Bluetooth 3-host channel switching (Fn+1/2/3), OS toggle switches, and noise dampening switch options.",
+    chunks: [
+      {
+        heading: "[Demo Manual] Pairing Mode & Mac/Windows Modifier Reset",
+        content:
+          "Flip the rear mode toggle to BT, hold Fn+1 for 4 seconds until key 1 blinks cyan, and select 'KeyCraft 75' in host Bluetooth settings. If Command/Alt keys appear swapped, verify the rear Win/Mac slide switch matches your computer OS.",
+      },
+      {
+        heading: "[Demo Manual] Acoustic Volume vs Switch Choice",
+        content:
+          "Tactile Brown switches provide a pronounced bump with moderate office audibility. For shared open-office or frequent microphone calls, customers preferring minimal key noise can exchange to KeyCraft 75% Silent Linear Switches.",
+      },
+    ],
+  },
+  {
+    merchantKey: "apexpulse",
+    productSlug: "ergolift-laptop-stand",
+    sourceType: "faq",
+    slug: "ergolift-stand-demo-fit-faq",
+    title: "[Demo FAQ] ErgoLift Precision Laptop Riser — Sizing & Hinge Tension Guide",
+    content:
+      "Synthetic RetainOS demonstration guide for selecting between ErgoLift Standard (13–14 inch) and Heavy Pro (15–17 inch) plus adjusting hex hinge tension if a stand lowers over time.",
+    chunks: [
+      {
+        heading: "[Demo FAQ] Laptop Weight & Footprint Fit (Standard vs Heavy Pro)",
+        content:
+          "ErgoLift Standard supports compact 13–14 inch laptops up to 2.0 kg. For heavier 15–17 inch workstation laptops exhibiting palm-rest bounce or desk wobble, exchange to ErgoLift Heavy Pro for a wider base plate and dual reinforced torque hinges.",
+      },
+    ],
+  },
+  {
+    merchantKey: "nordicthread",
+    productSlug: "fjord-merino-crew",
+    sourceType: "manual",
+    slug: "fjord-merino-demo-care-sizing-manual",
+    title: "[Demo Manual] Fjord 100% Merino Knit — Sizing Fit & Cold-Wash Care Manual",
+    content:
+      "Synthetic RetainOS demonstration care and fit manual for Fjord Merino Crewneck. Covers chest/shoulder garment measurements, pilling reduction, and flat-dry wool care.",
+    chunks: [
+      {
+        heading: "[Demo Manual] Tailored Shoulder Cut & Size-Up Layering Guidance",
+        content:
+          "Fjord Merino Crew uses a Scandinavian tailored silhouette across chest and shoulders. Medium fits a 38–40 inch chest cleanly over tees; customers planning button-down oxford layering should exchange up to Large.",
+      },
+      {
+        heading: "[Demo Manual] Cold Gentle Wash & De-Pilling Instructions",
+        content:
+          "Machine wash cold (30C max) on wool cycle with mild pH-neutral detergent, reshape while damp, and dry flat away from direct heat. Never tumble dry, as high heat shrinks extra-fine 19.5-micron merino fibers.",
+      },
+    ],
+  },
 ];

@@ -15,8 +15,10 @@
 
 ## Search & Vector Readiness
 - `pgvector` `0.8.2` is installed in `extensions` schema (`search_path` includes `extensions`).
-- `knowledge_chunks.embedding` uses `vector(1536)` with an HNSW `vector_cosine_ops` index; embeddings remain `NULL` during initial non-AI seed execution.
+- `knowledge_chunks.embedding` uses `vector(1536)` with an HNSW `vector_cosine_ops` index; embeddings stay `NULL` during non-AI seeding (`indexingStatus = 'keyword_only'`, `0` mock embeddings).
+- Every indexed chunk stores canonical `embedding_model` (`"${provider}::${modelId}"`) and `embedding_dimensions` (`1536`), paired with document `metadata_json.indexedChunkHashes` (`SHA-256` chunk digests) so stale chunks or incompatible embedding models are strictly excluded from cosine vector comparison.
 - `knowledge_documents.search_vector` and `knowledge_chunks.search_vector` use `tsvector` + GIN indexes updated automatically by `BEFORE INSERT OR UPDATE` triggers in `db/sql/0001_rls_storage_fts_triggers.sql`.
+- No additional P1.5 DDL migrations were required; the existing 36 RLS-enabled tables support document versioning (`version`, `metadata_json`), chunk embedding spaces, `mock_test` telemetry separation (`provider = 'mock:...'`, `isMockedTest = true`), and `evidence_assessments` source integrity (`source = 'deterministic'` for non-live runs).
 
 ## Financial & Inventory Guarantees
 - Monetary amounts use integer cents (`*_cents`); percentages/margins use basis points (`*_bps`).

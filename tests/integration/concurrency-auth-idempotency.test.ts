@@ -300,7 +300,7 @@ describe.skipIf(!hasLiveEnv)(
       // Cross-customer workspace read & cross-merchant read both return null
       expect(await getCustomerReturnWorkspace(viewerB, retId)).toBeNull();
       expect(await getMerchantReturnDetail(nordicMerchantId, retId)).toBeNull();
-    });
+    }, 90_000);
 
     it("enforces mutual exclusion between concurrent exchange acceptance & refund request", async () => {
       const { createSimulatedOrder, getCustomerOrderDetail } = await import(
@@ -415,7 +415,7 @@ describe.skipIf(!hasLiveEnv)(
           (select count(*)::int from public.financial_events where return_request_id = ${retId} and event_type = 'refund_issued_simulated') as ref_cnt
       `;
       expect(counts.ex_cnt + counts.ref_cnt).toBeLessThanOrEqual(1);
-    });
+    }, 90_000);
 
     it("restricts troubleshooting FTS retrieval to target product/shared docs and logs authentic deterministic AI telemetry", async () => {
       const { retrieveKnowledgeForTroubleshooting } = await import(

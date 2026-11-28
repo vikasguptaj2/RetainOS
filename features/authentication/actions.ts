@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { auditLogs, profiles } from "@/db/schema";
 import { getCurrentViewer } from "@/lib/auth/session";
-import { getServerEnv } from "@/lib/env/server";
+import { resolveSafeAuthRedirectOrigin } from "@/lib/auth/origin";
 import { enforceRateLimit } from "@/lib/security/rate-limit";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
@@ -119,13 +119,13 @@ export async function signUpAction(
     };
   }
 
-  const env = getServerEnv();
+  const origin = await resolveSafeAuthRedirectOrigin();
   const supabase = await createSupabaseServerClient();
   const { data, error } = await supabase.auth.signUp({
     email: parsed.data.email,
     password: parsed.data.password,
     options: {
-      emailRedirectTo: `${env.NEXT_PUBLIC_APP_URL}/auth/callback?next=/account`,
+      emailRedirectTo: `${origin}/auth/callback?next=/account`,
       data: {
         full_name: parsed.data.fullName,
       },
@@ -181,10 +181,10 @@ export async function requestPasswordResetAction(
     };
   }
 
-  const env = getServerEnv();
+  const origin = await resolveSafeAuthRedirectOrigin();
   const supabase = await createSupabaseServerClient();
   await supabase.auth.resetPasswordForEmail(parsed.data.email, {
-    redirectTo: `${env.NEXT_PUBLIC_APP_URL}/auth/callback?next=/reset-password`,
+    redirectTo: `${origin}/auth/callback?next=/reset-password`,
   });
 
   // Always return neutral confirmation to prevent email enumeration

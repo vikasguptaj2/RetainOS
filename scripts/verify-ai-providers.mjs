@@ -115,6 +115,59 @@ async function main() {
         };
       }
 
+      const flashAndProModels = models
+        .filter(
+          (m) =>
+            m.methods.includes("generateContent") &&
+            /gemini-(2|3)/i.test(m.id) &&
+            !/tts|image|robotics|computer-use|live|deep-research|transcribe/i.test(m.id)
+        )
+        .slice(0, 20)
+        .map((m) => m.id);
+
+      const probeGenCandidates = Array.from(
+        new Set(
+          [
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            configuredGen && models.some((m) => m.id === configuredGen) ? configuredGen : null,
+            ...flashAndProModels,
+          ].filter((id) => Boolean(id) && models.some((m) => m.id === id))
+        )
+      ).slice(0, 4);
+
+      const generationProbes = [];
+      for (const genModel of probeGenCandidates) {
+        const genRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${genModel}:generateContent`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": apiKey,
+            },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: "Respond with OK" }] }],
+              generationConfig: { maxOutputTokens: 16 },
+            }),
+          }
+        );
+        const genData = await genRes.json().catch(() => null);
+        const candidateText =
+          genData?.candidates?.[0]?.content?.parts
+            ?.map((p) => p?.text ?? "")
+            .join("")
+            .trim() ?? null;
+        generationProbes.push({
+          model: genModel,
+          ok: genRes.ok && Boolean(candidateText),
+          status: genRes.status,
+          textPreview: candidateText ? candidateText.slice(0, 40) : null,
+          error: genData?.error?.message ?? null,
+        });
+      }
+
       summary.providers.google = {
         ok: true,
         configuredGenExists: configuredGen
@@ -123,15 +176,8 @@ async function main() {
         configuredEmbExists: configuredEmb
           ? models.some((m) => m.id === configuredEmb)
           : null,
-        flashAndProModels: models
-          .filter(
-            (m) =>
-              m.methods.includes("generateContent") &&
-              /gemini-(2|3)/i.test(m.id) &&
-              !/tts|image|robotics|computer-use|live/i.test(m.id)
-          )
-          .slice(0, 20)
-          .map((m) => m.id),
+        flashAndProModels,
+        generationProbes,
         embedCandidates,
         embedding1536Test,
       };
@@ -240,6 +286,9 @@ async function main() {
           .filter((id) => /^gpt-(4o|4\.1|5)/i.test(id))
           .sort()
           .slice(0, 20),
+        embeddingModels: ids
+          .filter((id) => /embedding/i.test(id))
+          .sort(),
       };
     } else {
       summary.providers.openai = {

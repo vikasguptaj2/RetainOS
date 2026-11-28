@@ -43,6 +43,7 @@ export interface RootCauseAISynthesisOverride {
   actionableRecommendation: string;
   provider: string;
   modelId: string;
+  isMockedTest?: boolean;
 }
 
 /**
@@ -248,7 +249,8 @@ export async function persistMerchantRootCauseFindings(params: {
     const key = `${item.sku}::${item.dominantReason}`;
     const aiOverlay = params.aiSyntheses?.get(key) ?? null;
 
-    const sourceMode = aiOverlay ? "ai" : "deterministic";
+    const sourceMode =
+      aiOverlay && !aiOverlay.isMockedTest ? "ai" : "deterministic";
     const summary = aiOverlay
       ? aiOverlay.hypothesisSummary
       : item.deterministicSummary;
@@ -276,6 +278,7 @@ export async function persistMerchantRootCauseFindings(params: {
             actionableRecommendation: aiOverlay.actionableRecommendation,
             provider: aiOverlay.provider,
             modelId: aiOverlay.modelId,
+            isMockedTest: Boolean(aiOverlay.isMockedTest),
           }
         : null,
     };

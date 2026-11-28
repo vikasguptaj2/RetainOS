@@ -23,6 +23,13 @@ export function enforceRateLimit({
   windowMs,
 }: RateLimitConfig): { remaining: number; resetAt: number } {
   const now = Date.now();
+  if (buckets.size > 2000) {
+    for (const [k, b] of buckets.entries()) {
+      if (b.resetAt <= now) {
+        buckets.delete(k);
+      }
+    }
+  }
   const existing = buckets.get(key);
 
   if (!existing || existing.resetAt <= now) {

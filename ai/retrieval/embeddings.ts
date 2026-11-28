@@ -4,6 +4,7 @@ import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import { getServerEnv, type EmbeddingCredentials } from "@/lib/env/server";
 import { resolveEmbeddingCapability } from "@/ai/providers/registry";
+import { sanitizeExternalErrorMessage } from "@/lib/security/error-sanitizer";
 
 export type EmbeddingTaskType = "RETRIEVAL_DOCUMENT" | "RETRIEVAL_QUERY";
 
@@ -19,10 +20,94 @@ export interface EmbedBatchResult {
   vectors: number[][] | null;
   provider: string | null;
   modelId: string | null;
+  spaceId: string | null;
   dimensions: number;
   fallbackReasons: string[];
   totalTokens?: number;
   latencyMs: number;
+}
+
+/**
+ * Canonical `(provider, modelId)` embedding space key stored alongside dimensions
+ * on `knowledge_chunks.embedding_model` so identical model names across different
+ * providers are never mistakenly treated as compatible vector spaces.
+ */
+export function formatEmbeddingSpaceId(provider: string, modelId: string): string {
+  const cleanProvider = provider.trim().toLowerCase();
+  const cleanModel = modelId.trim();
+  return `${cleanProvider}::${cleanModel}`;
+}
+
+export function parseEmbeddingSpaceId(raw: string | null | undefined): {
+  provider: string | null;
+  modelId: string | null;
+} {
+  if (!raw || typeof raw !== "string" || !raw.trim()) {
+    return { provider: null, modelId: null };
+  }
+  const idx = raw.indexOf("::");
+  if (idx <= 0) {
+    return { provider: null, modelId: raw.trim() };
+  }
+  return {
+    provider: raw.slice(0, idx),
+    modelId: raw.slice(idx + 2),
+  };
+}
+
+/**
+ * Validates batch length, exact vector dimensionality, finiteness, and positive
+ * Euclidean norm (rejecting all-zero / near-zero unusable pgvector inputs).
+ */
+export function validateEmbeddingVectors(params: {
+  vectors: unknown;
+  expectedCount: number;
+  expectedDimensions: number;
+}): { valid: boolean; reason?: string } {
+  if (!Array.isArray(params.vectors)) {
+    return { valid: false, reason: "Embedding response is not an array." };
+  }
+  if (params.vectors.length !== params.expectedCount) {
+    return {
+      valid: false,
+      reason: `Embedding batch count mismatch (expected ${params.expectedCount}, got ${params.vectors.length}).`,
+    };
+  }
+  if (params.expectedCount === 0) {
+    return { valid: true };
+  }
+
+  for (let i = 0; i < params.vectors.length; i++) {
+    const vec = params.vectors[i];
+    if (!Array.isArray(vec) || vec.length !== params.expectedDimensions) {
+      const actualLen = Array.isArray(vec) ? vec.length : "non-array";
+      return {
+        valid: false,
+        reason: `Vector #${i} dimension mismatch (expected ${params.expectedDimensions}, got ${actualLen}).`,
+      };
+    }
+
+    let sumSq = 0;
+    for (let j = 0; j < vec.length; j++) {
+      const val = vec[j];
+      if (typeof val !== "number" || !Number.isFinite(val)) {
+        return {
+          valid: false,
+          reason: `Vector #${i} contains non-finite value at index ${j}.`,
+        };
+      }
+      sumSq += val * val;
+    }
+
+    if (!Number.isFinite(sumSq) || sumSq <= 1e-12) {
+      return {
+        valid: false,
+        reason: `Vector #${i} has unusable zero or near-zero magnitude.`,
+      };
+    }
+  }
+
+  return { valid: true };
 }
 
 function buildProviderEmbeddingModel(
@@ -61,35 +146,28 @@ function buildEmbeddingProviderOptions(
   return undefined;
 }
 
-function validateVectorDimensions(
-  vectors: number[][],
-  expectedDimensions: number
-): boolean {
-  if (vectors.length === 0) return false;
-  return vectors.every(
-    (vec) =>
-      Array.isArray(vec) &&
-      vec.length === expectedDimensions &&
-      vec.every((n) => typeof n === "number" && Number.isFinite(n))
-  );
-}
-
 export function formatVectorLiteral(vector: number[]): string {
   return `[${vector.map((v) => (Number.isFinite(v) ? Number(v).toFixed(8) : "0")).join(",")}]`;
 }
 
 /**
  * Embeds a single search query for pgvector similarity search, strictly
- * validating output dimensions (1536) and falling back cleanly when unavailable.
+ * validating output dimensions (1536), finiteness, and norm while falling back
+ * cleanly when unavailable.
  */
 export async function embedSearchQuery(params: {
   text: string;
+  targetProvider?: "google" | "openai";
+  disableFallback?: boolean;
+  timeoutMs?: number;
+  abortSignal?: AbortSignal;
   overrideModel?: EmbeddingOverrideModel;
 }): Promise<{
   ok: boolean;
   vector: number[] | null;
   provider: string | null;
   modelId: string | null;
+  spaceId: string | null;
   dimensions: number;
   fallbackReasons: string[];
   latencyMs: number;
@@ -100,27 +178,41 @@ export async function embedSearchQuery(params: {
 
   if (params.overrideModel) {
     const targetDims = params.overrideModel.dimensions;
+    const budgetMs = params.timeoutMs ?? 15_000;
+    const spaceId = formatEmbeddingSpaceId(
+      params.overrideModel.provider,
+      params.overrideModel.modelId
+    );
     if (!cleanText) {
       return {
         ok: false,
         vector: null,
         provider: null,
         modelId: null,
+        spaceId: null,
         dimensions: targetDims,
         fallbackReasons: ["Query text is empty."],
         latencyMs: Date.now() - startedAt,
       };
     }
     try {
+      const signal = params.abortSignal
+        ? AbortSignal.any([params.abortSignal, AbortSignal.timeout(budgetMs)])
+        : AbortSignal.timeout(budgetMs);
       const res = await embed({
         model: params.overrideModel.model,
         value: cleanText,
         maxRetries: 0,
-        abortSignal: AbortSignal.timeout(15_000),
+        abortSignal: signal,
       });
-      if (!validateVectorDimensions([res.embedding], targetDims)) {
+      const validation = validateEmbeddingVectors({
+        vectors: [res.embedding],
+        expectedCount: 1,
+        expectedDimensions: targetDims,
+      });
+      if (!validation.valid) {
         fallbackReasons.push(
-          `Override embedding dimension mismatch (expected ${targetDims}, got ${res.embedding.length}).`
+          `Override embedding validation failed: ${validation.reason}`
         );
       } else {
         return {
@@ -128,6 +220,7 @@ export async function embedSearchQuery(params: {
           vector: res.embedding,
           provider: params.overrideModel.provider,
           modelId: params.overrideModel.modelId,
+          spaceId,
           dimensions: targetDims,
           fallbackReasons,
           latencyMs: Date.now() - startedAt,
@@ -135,7 +228,7 @@ export async function embedSearchQuery(params: {
       }
     } catch (err) {
       fallbackReasons.push(
-        `Override embedding query failed: ${err instanceof Error ? err.message : String(err)}`
+        `Override embedding query failed: ${sanitizeExternalErrorMessage(err)}`
       );
     }
     return {
@@ -143,6 +236,7 @@ export async function embedSearchQuery(params: {
       vector: null,
       provider: null,
       modelId: null,
+      spaceId: null,
       dimensions: targetDims,
       fallbackReasons,
       latencyMs: Date.now() - startedAt,
@@ -158,6 +252,7 @@ export async function embedSearchQuery(params: {
       vector: null,
       provider: null,
       modelId: null,
+      spaceId: null,
       dimensions: targetDims,
       fallbackReasons: ["Query text is empty."],
       latencyMs: Date.now() - startedAt,
@@ -165,26 +260,57 @@ export async function embedSearchQuery(params: {
   }
 
   const config = resolveEmbeddingCapability();
+  const candidates = params.targetProvider
+    ? config.candidates.filter((c) => c.provider === params.targetProvider)
+    : params.disableFallback
+      ? config.candidates.slice(0, 1)
+      : config.candidates;
 
-  if (config.mode !== "provider_ready") {
+  if (config.mode !== "provider_ready" || candidates.length === 0) {
     return {
       ok: false,
       vector: null,
       provider: null,
       modelId: null,
+      spaceId: null,
       dimensions: targetDims,
-      fallbackReasons: [config.reason],
+      fallbackReasons: [
+        params.targetProvider
+          ? `Missing API credentials for embedding provider "${params.targetProvider}".`
+          : config.reason,
+      ],
       latencyMs: Date.now() - startedAt,
     };
   }
 
-  for (const candidate of config.candidates) {
+  const overallTimeoutMs = params.timeoutMs ?? config.timeoutMs;
+  const deadlineAtMs = startedAt + overallTimeoutMs;
+
+  for (const candidate of candidates) {
+    if (params.abortSignal?.aborted) {
+      fallbackReasons.push("Embedding request cancelled by caller signal.");
+      break;
+    }
+
     const modelCandidates =
       candidate.provider === "google" && candidate.model !== "gemini-embedding-001"
         ? [candidate.model, "gemini-embedding-001"]
         : [candidate.model];
 
     for (const modelId of modelCandidates) {
+      if (params.abortSignal?.aborted) {
+        fallbackReasons.push("Embedding request cancelled by caller signal.");
+        break;
+      }
+
+      const remainingMs = deadlineAtMs - Date.now();
+      if (remainingMs < 350) {
+        fallbackReasons.push(
+          `Embedding deadline (${overallTimeoutMs}ms) exhausted before ${candidate.provider} (${modelId}).`
+        );
+        break;
+      }
+
       try {
         const model = buildProviderEmbeddingModel({
           ...candidate,
@@ -195,17 +321,26 @@ export async function embedSearchQuery(params: {
           candidate.dimensions,
           "RETRIEVAL_QUERY"
         );
+        const signal = params.abortSignal
+          ? AbortSignal.any([params.abortSignal, AbortSignal.timeout(remainingMs)])
+          : AbortSignal.timeout(remainingMs);
+
         const res = await embed({
           model,
           value: cleanText,
           providerOptions,
-          maxRetries: config.maxRetries,
-          abortSignal: AbortSignal.timeout(config.timeoutMs),
+          maxRetries: remainingMs < 4000 ? 0 : config.maxRetries,
+          abortSignal: signal,
         });
 
-        if (!validateVectorDimensions([res.embedding], candidate.dimensions)) {
+        const validation = validateEmbeddingVectors({
+          vectors: [res.embedding],
+          expectedCount: 1,
+          expectedDimensions: candidate.dimensions,
+        });
+        if (!validation.valid) {
           fallbackReasons.push(
-            `${candidate.provider} (${modelId}) returned ${res.embedding.length}d instead of ${candidate.dimensions}d.`
+            `${candidate.provider} (${modelId}) invalid query vector: ${validation.reason}`
           );
           continue;
         }
@@ -215,13 +350,14 @@ export async function embedSearchQuery(params: {
           vector: res.embedding,
           provider: candidate.provider,
           modelId,
+          spaceId: formatEmbeddingSpaceId(candidate.provider, modelId),
           dimensions: candidate.dimensions,
           fallbackReasons,
           latencyMs: Date.now() - startedAt,
         };
       } catch (err) {
         fallbackReasons.push(
-          `${candidate.provider} (${modelId}) query embed failed: ${err instanceof Error ? err.message : String(err)}`
+          `${candidate.provider} (${modelId}) query embed failed: ${sanitizeExternalErrorMessage(err)}`
         );
       }
     }
@@ -232,6 +368,7 @@ export async function embedSearchQuery(params: {
     vector: null,
     provider: null,
     modelId: null,
+    spaceId: null,
     dimensions: targetDims,
     fallbackReasons,
     latencyMs: Date.now() - startedAt,
@@ -243,6 +380,10 @@ export async function embedSearchQuery(params: {
  */
 export async function embedKnowledgeTexts(params: {
   texts: string[];
+  targetProvider?: "google" | "openai";
+  disableFallback?: boolean;
+  timeoutMs?: number;
+  abortSignal?: AbortSignal;
   overrideModel?: EmbeddingOverrideModel;
 }): Promise<EmbedBatchResult> {
   const startedAt = Date.now();
@@ -250,34 +391,47 @@ export async function embedKnowledgeTexts(params: {
 
   if (params.overrideModel) {
     const targetDims = params.overrideModel.dimensions;
+    const budgetMs = params.timeoutMs ?? 15_000;
+    const spaceId = formatEmbeddingSpaceId(
+      params.overrideModel.provider,
+      params.overrideModel.modelId
+    );
     if (params.texts.length === 0) {
       return {
         ok: true,
         vectors: [],
         provider: null,
         modelId: null,
+        spaceId: null,
         dimensions: targetDims,
         fallbackReasons: [],
         latencyMs: Date.now() - startedAt,
       };
     }
     try {
+      const signal = params.abortSignal
+        ? AbortSignal.any([params.abortSignal, AbortSignal.timeout(budgetMs)])
+        : AbortSignal.timeout(budgetMs);
       const res = await embedMany({
         model: params.overrideModel.model,
         values: params.texts,
         maxRetries: 0,
-        abortSignal: AbortSignal.timeout(15_000),
+        abortSignal: signal,
       });
-      if (!validateVectorDimensions(res.embeddings, targetDims)) {
+      const validation = validateEmbeddingVectors({
+        vectors: res.embeddings,
+        expectedCount: params.texts.length,
+        expectedDimensions: targetDims,
+      });
+      if (!validation.valid) {
         return {
           ok: false,
           vectors: null,
           provider: null,
           modelId: null,
+          spaceId: null,
           dimensions: targetDims,
-          fallbackReasons: [
-            `Expected ${targetDims}-dimensional vectors for batch embedding.`,
-          ],
+          fallbackReasons: [validation.reason ?? "Invalid batch embedding vectors."],
           latencyMs: Date.now() - startedAt,
         };
       }
@@ -286,6 +440,7 @@ export async function embedKnowledgeTexts(params: {
         vectors: res.embeddings,
         provider: params.overrideModel.provider,
         modelId: params.overrideModel.modelId,
+        spaceId,
         dimensions: targetDims,
         fallbackReasons,
         totalTokens: res.usage?.tokens,
@@ -297,9 +452,10 @@ export async function embedKnowledgeTexts(params: {
         vectors: null,
         provider: null,
         modelId: null,
+        spaceId: null,
         dimensions: targetDims,
         fallbackReasons: [
-          `Override batch embed failed: ${err instanceof Error ? err.message : String(err)}`,
+          `Override batch embed failed: ${sanitizeExternalErrorMessage(err)}`,
         ],
         latencyMs: Date.now() - startedAt,
       };
@@ -315,6 +471,7 @@ export async function embedKnowledgeTexts(params: {
       vectors: [],
       provider: null,
       modelId: null,
+      spaceId: null,
       dimensions: targetDims,
       fallbackReasons: [],
       latencyMs: Date.now() - startedAt,
@@ -322,26 +479,57 @@ export async function embedKnowledgeTexts(params: {
   }
 
   const config = resolveEmbeddingCapability();
+  const candidates = params.targetProvider
+    ? config.candidates.filter((c) => c.provider === params.targetProvider)
+    : params.disableFallback
+      ? config.candidates.slice(0, 1)
+      : config.candidates;
 
-  if (config.mode !== "provider_ready") {
+  if (config.mode !== "provider_ready" || candidates.length === 0) {
     return {
       ok: false,
       vectors: null,
       provider: null,
       modelId: null,
+      spaceId: null,
       dimensions: targetDims,
-      fallbackReasons: [config.reason],
+      fallbackReasons: [
+        params.targetProvider
+          ? `Missing API credentials for embedding provider "${params.targetProvider}".`
+          : config.reason,
+      ],
       latencyMs: Date.now() - startedAt,
     };
   }
 
-  for (const candidate of config.candidates) {
+  const overallTimeoutMs = params.timeoutMs ?? config.timeoutMs;
+  const deadlineAtMs = startedAt + overallTimeoutMs;
+
+  for (const candidate of candidates) {
+    if (params.abortSignal?.aborted) {
+      fallbackReasons.push("Batch embedding cancelled by caller signal.");
+      break;
+    }
+
     const modelCandidates =
       candidate.provider === "google" && candidate.model !== "gemini-embedding-001"
         ? [candidate.model, "gemini-embedding-001"]
         : [candidate.model];
 
     for (const modelId of modelCandidates) {
+      if (params.abortSignal?.aborted) {
+        fallbackReasons.push("Batch embedding cancelled by caller signal.");
+        break;
+      }
+
+      const remainingMs = deadlineAtMs - Date.now();
+      if (remainingMs < 350) {
+        fallbackReasons.push(
+          `Embedding deadline (${overallTimeoutMs}ms) exhausted before ${candidate.provider} (${modelId}).`
+        );
+        break;
+      }
+
       try {
         const model = buildProviderEmbeddingModel({
           ...candidate,
@@ -352,17 +540,26 @@ export async function embedKnowledgeTexts(params: {
           candidate.dimensions,
           "RETRIEVAL_DOCUMENT"
         );
+        const signal = params.abortSignal
+          ? AbortSignal.any([params.abortSignal, AbortSignal.timeout(remainingMs)])
+          : AbortSignal.timeout(remainingMs);
+
         const res = await embedMany({
           model,
           values: params.texts,
           providerOptions,
-          maxRetries: config.maxRetries,
-          abortSignal: AbortSignal.timeout(config.timeoutMs),
+          maxRetries: remainingMs < 4000 ? 0 : config.maxRetries,
+          abortSignal: signal,
         });
 
-        if (!validateVectorDimensions(res.embeddings, candidate.dimensions)) {
+        const validation = validateEmbeddingVectors({
+          vectors: res.embeddings,
+          expectedCount: params.texts.length,
+          expectedDimensions: candidate.dimensions,
+        });
+        if (!validation.valid) {
           fallbackReasons.push(
-            `${candidate.provider} (${modelId}) returned invalid vector dimensions.`
+            `${candidate.provider} (${modelId}) invalid batch vectors: ${validation.reason}`
           );
           continue;
         }
@@ -372,6 +569,7 @@ export async function embedKnowledgeTexts(params: {
           vectors: res.embeddings,
           provider: candidate.provider,
           modelId,
+          spaceId: formatEmbeddingSpaceId(candidate.provider, modelId),
           dimensions: candidate.dimensions,
           fallbackReasons,
           totalTokens: res.usage?.tokens,
@@ -379,7 +577,7 @@ export async function embedKnowledgeTexts(params: {
         };
       } catch (err) {
         fallbackReasons.push(
-          `${candidate.provider} (${modelId}) batch embed failed: ${err instanceof Error ? err.message : String(err)}`
+          `${candidate.provider} (${modelId}) batch embed failed: ${sanitizeExternalErrorMessage(err)}`
         );
       }
     }
@@ -390,6 +588,7 @@ export async function embedKnowledgeTexts(params: {
     vectors: null,
     provider: null,
     modelId: null,
+    spaceId: null,
     dimensions: targetDims,
     fallbackReasons,
     latencyMs: Date.now() - startedAt,

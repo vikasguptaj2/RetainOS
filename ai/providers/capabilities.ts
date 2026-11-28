@@ -138,7 +138,7 @@ export function isModelCompatibleWithCapability(
 
   // Non-embedding calls must reject pure audio/embedding/image-generation/guard models
   if (
-    /(embedding|embed|tts|whisper|transcribe|imagen|dall-e|sora|veo|prompt-guard|llama-guard)/i.test(
+    /(embedding|embed|tts|whisper|transcribe|imagen|dall-e|sora|veo|prompt-guard|llama-guard|image-generation|computer-use|robotics|deep-research|live-preview|-image($|-))/i.test(
       lower
     )
   ) {

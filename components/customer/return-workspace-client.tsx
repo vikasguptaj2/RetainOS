@@ -628,24 +628,32 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
                         tone={
                           troubleshootMeta.executionMode === "ai"
                             ? "accent"
-                            : "neutral"
+                            : troubleshootMeta.executionMode === "mock_test"
+                              ? "warning"
+                              : "neutral"
                         }
                       >
                         {troubleshootMeta.executionMode === "ai"
                           ? `AI RAG · ${troubleshootMeta.executedProvider ?? ""}/${troubleshootMeta.executedModelId ?? ""}`
-                          : "Deterministic Retrieval"}
+                          : troubleshootMeta.executionMode === "mock_test"
+                            ? `Mock Test Harness · ${troubleshootMeta.executedProvider ?? ""}/${troubleshootMeta.executedModelId ?? ""}`
+                            : "Deterministic Retrieval"}
                       </Badge>
                     ) : latestTroubleshootTelemetry ? (
                       <Badge
                         tone={
                           latestTroubleshootTelemetry.executionMode === "ai"
                             ? "accent"
-                            : "neutral"
+                            : latestTroubleshootTelemetry.executionMode === "mock_test"
+                              ? "warning"
+                              : "neutral"
                         }
                       >
                         {latestTroubleshootTelemetry.executionMode === "ai"
                           ? `AI RAG · ${latestTroubleshootTelemetry.provider}/${latestTroubleshootTelemetry.modelId}`
-                          : "Deterministic Retrieval"}
+                          : latestTroubleshootTelemetry.executionMode === "mock_test"
+                            ? `Mock Test Harness · ${latestTroubleshootTelemetry.provider}/${latestTroubleshootTelemetry.modelId}`
+                            : "Deterministic Retrieval"}
                       </Badge>
                     ) : null}
                     {troubleshootMeta?.retrievalMode ? (
@@ -755,12 +763,16 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
                         tone={
                           latestExchangeTelemetry.executionMode === "ai"
                             ? "accent"
-                            : "neutral"
+                            : latestExchangeTelemetry.executionMode === "mock_test"
+                              ? "warning"
+                              : "neutral"
                         }
                       >
                         {latestExchangeTelemetry.executionMode === "ai"
                           ? `AI Advisor · ${latestExchangeTelemetry.provider}/${latestExchangeTelemetry.modelId}`
-                          : "Deterministic Engine"}
+                          : latestExchangeTelemetry.executionMode === "mock_test"
+                            ? `Mock Test Harness · ${latestExchangeTelemetry.provider}/${latestExchangeTelemetry.modelId}`
+                            : "Deterministic Engine"}
                       </Badge>
                     ) : null}
                   </div>

@@ -1,11 +1,19 @@
 import "server-only";
-import { generateText, Output, stepCountIs, type LanguageModel, type ModelMessage, type ToolSet } from "ai";
+import {
+  generateText,
+  Output,
+  stepCountIs,
+  type LanguageModel,
+  type ModelMessage,
+  type ToolSet,
+} from "ai";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { createGroq } from "@ai-sdk/groq";
 import { createOpenAI } from "@ai-sdk/openai";
 import type { z } from "zod";
 import { getProviderCredentials, getServerEnv } from "@/lib/env/server";
+import { resolveIsolatedE2EMockModels } from "@/lib/env/test-harness";
 import {
   buildCandidateModelsForProvider,
   type AICapability,
@@ -15,8 +23,27 @@ import { resolveAICapability } from "@/ai/providers/registry";
 import {
   isCatalogModelSupportedForCapability,
   recordRuntimeInferenceResult,
+  resolveCatalogVerifiedFallbackModelsForProvider,
   verifyProviderModelCatalog,
 } from "@/ai/providers/model-verification";
+import { sanitizeExternalErrorMessage } from "@/lib/security/error-sanitizer";
+
+export type AIErrorCategory =
+  | "auth"
+  | "model_not_found"
+  | "rate_limit"
+  | "timeout"
+  | "aborted"
+  | "schema_validation"
+  | "capability_unsupported"
+  | "network"
+  | "unknown";
+
+export interface ClassifiedAIError {
+  category: AIErrorCategory;
+  retryable: boolean;
+  sanitizedMessage: string;
+}
 
 export interface NormalizedTokenUsage {
   inputTokens?: number;
@@ -30,6 +57,15 @@ export interface ExecutedToolCallRecord {
   input: Record<string, unknown>;
 }
 
+export interface AttemptExecutionTrace {
+  provider: string;
+  modelId: string;
+  ok: boolean;
+  latencyMs: number;
+  errorCategory?: AIErrorCategory;
+  errorMessage?: string;
+}
+
 export interface AIModelOverrideEntry {
   provider: AIProviderId;
   modelId: string;
@@ -38,7 +74,8 @@ export interface AIModelOverrideEntry {
 
 export interface ExecuteAICallResult<TOutput> {
   ok: boolean;
-  executionMode: "ai" | "deterministic";
+  executionMode: "ai" | "mock_test" | "deterministic";
+  isMockedTest: boolean;
   executedProvider: AIProviderId | "deterministic";
   executedModelId: string;
   output: TOutput | null;
@@ -46,15 +83,72 @@ export interface ExecuteAICallResult<TOutput> {
   usage: NormalizedTokenUsage | null;
   toolCalls: ExecutedToolCallRecord[];
   stepsCount: number;
+  attemptEvents: AttemptExecutionTrace[];
   fallbackReasons: string[];
   latencyMs: number;
+  errorCategory?: AIErrorCategory;
   errorMessage?: string;
 }
 
-export type LanguageModelFactory = (
-  provider: AIProviderId,
-  modelId: string
-) => LanguageModel | null;
+export function classifyAIError(err: unknown): ClassifiedAIError {
+  const sanitizedMessage = sanitizeExternalErrorMessage(err);
+  const anyErr = err as { statusCode?: unknown; name?: unknown } | null;
+  const statusCode =
+    typeof anyErr?.statusCode === "number" ? anyErr.statusCode : undefined;
+  const lower = sanitizedMessage.toLowerCase();
+
+  if (
+    anyErr?.name === "AbortError" ||
+    /abort|cancelled by caller|deadline|timed? out/i.test(lower)
+  ) {
+    const isTimeout = /timeout|timed? out|deadline/i.test(lower);
+    return {
+      category: isTimeout ? "timeout" : "aborted",
+      retryable: false,
+      sanitizedMessage,
+    };
+  }
+  if (
+    statusCode === 401 ||
+    statusCode === 403 ||
+    /\b(401|403|unauthorized|invalid api key|api key not valid|forbidden|permission_denied)\b/i.test(
+      lower
+    )
+  ) {
+    return { category: "auth", retryable: false, sanitizedMessage };
+  }
+  if (
+    statusCode === 404 ||
+    /\b(404|model not found|does not exist|is not found for api version)\b/i.test(
+      lower
+    )
+  ) {
+    return { category: "model_not_found", retryable: false, sanitizedMessage };
+  }
+  if (
+    statusCode === 429 ||
+    statusCode === 503 ||
+    /\b(429|503|rate limit|quota exceeded|resource_exhausted|quota|too many requests|high demand|overloaded|service unavailable)\b/i.test(
+      lower
+    )
+  ) {
+    return { category: "rate_limit", retryable: true, sanitizedMessage };
+  }
+  if (/no output generated|json|schema|zod|validation|parse/i.test(lower)) {
+    return { category: "schema_validation", retryable: false, sanitizedMessage };
+  }
+  if (/unsupported|does not support|modality|image input/i.test(lower)) {
+    return { category: "capability_unsupported", retryable: false, sanitizedMessage };
+  }
+  if (
+    statusCode === 502 ||
+    statusCode === 504 ||
+    /fetch failed|econnreset|enotfound|econnrefused|network|socket/i.test(lower)
+  ) {
+    return { category: "network", retryable: true, sanitizedMessage };
+  }
+  return { category: "unknown", retryable: true, sanitizedMessage };
+}
 
 function createLiveLanguageModel(
   provider: AIProviderId,
@@ -98,15 +192,18 @@ export function extractTokenUsage(usage: unknown): NormalizedTokenUsage | null {
       val &&
       typeof val === "object" &&
       "total" in val &&
-      typeof (val as { total?: unknown }).total === "number"
+      typeof (val as { total?: unknown }).total === "number" &&
+      Number.isFinite((val as { total: number }).total)
     ) {
       return Math.trunc((val as { total: number }).total);
     }
     return undefined;
   };
 
-  const inputTokens = readTokenCount(raw.inputTokens);
-  const outputTokens = readTokenCount(raw.outputTokens);
+  const inputTokens =
+    readTokenCount(raw.inputTokens) ?? readTokenCount(raw.promptTokens);
+  const outputTokens =
+    readTokenCount(raw.outputTokens) ?? readTokenCount(raw.completionTokens);
   const rawTotal = readTokenCount(raw.totalTokens);
   const totalTokens =
     rawTotal ??
@@ -125,16 +222,6 @@ export function extractTokenUsage(usage: unknown): NormalizedTokenUsage | null {
   return { inputTokens, outputTokens, totalTokens };
 }
 
-function summarizeError(err: unknown): string {
-  if (err instanceof Error) {
-    const anyErr = err as Error & { statusCode?: number; cause?: unknown };
-    const statusPrefix =
-      typeof anyErr.statusCode === "number" ? `[HTTP ${anyErr.statusCode}] ` : "";
-    return `${statusPrefix}${anyErr.message}`.slice(0, 260);
-  }
-  return String(err).slice(0, 260);
-}
-
 interface CandidateAttempt {
   provider: AIProviderId;
   modelId: string;
@@ -145,7 +232,14 @@ async function buildExecutionCandidates(params: {
   capability: AICapability;
   overrideModels?: AIModelOverrideEntry[];
   verifyCatalog?: boolean;
-}): Promise<{ candidates: CandidateAttempt[]; preflightReasons: string[] }> {
+  targetProvider?: AIProviderId;
+  disableFallback?: boolean;
+  deadlineAtMs: number;
+}): Promise<{
+  candidates: CandidateAttempt[];
+  preflightReasons: string[];
+  isMockOverride: boolean;
+}> {
   const preflightReasons: string[] = [];
 
   if (params.overrideModels && params.overrideModels.length > 0) {
@@ -156,26 +250,61 @@ async function buildExecutionCandidates(params: {
         model: entry.model,
       })),
       preflightReasons,
+      isMockOverride: true,
     };
   }
 
-  const aiConfig = resolveAICapability(params.capability);
-  if (aiConfig.route.mode === "deterministic_fallback") {
-    preflightReasons.push(aiConfig.route.reason);
-    return { candidates: [], preflightReasons };
+  const isolatedHarness = await resolveIsolatedE2EMockModels(params.capability);
+  if (isolatedHarness && isolatedHarness.length > 0) {
+    return {
+      candidates: isolatedHarness,
+      preflightReasons,
+      isMockOverride: true,
+    };
   }
 
-  const orderedRouteEntries = [
-    {
-      provider: aiConfig.route.selectedProvider as AIProviderId,
-      model: aiConfig.route.selectedModelId,
-    },
-    ...aiConfig.route.fallbackChain,
-  ];
+  let orderedRouteEntries: Array<{ provider: AIProviderId; model: string }> = [];
+
+  if (params.targetProvider) {
+    const creds = getProviderCredentials(params.targetProvider);
+    if (!creds) {
+      preflightReasons.push(
+        `Missing API credentials for target provider "${params.targetProvider}".`
+      );
+      return { candidates: [], preflightReasons, isMockOverride: false };
+    }
+    orderedRouteEntries = [{ provider: params.targetProvider, model: creds.model }];
+  } else {
+    const aiConfig = resolveAICapability(params.capability);
+    if (aiConfig.route.mode === "deterministic_fallback") {
+      preflightReasons.push(aiConfig.route.reason);
+      return { candidates: [], preflightReasons, isMockOverride: false };
+    }
+
+    orderedRouteEntries = params.disableFallback
+      ? [
+          {
+            provider: aiConfig.route.selectedProvider as AIProviderId,
+            model: aiConfig.route.selectedModelId,
+          },
+        ]
+      : [
+          {
+            provider: aiConfig.route.selectedProvider as AIProviderId,
+            model: aiConfig.route.selectedModelId,
+          },
+          ...aiConfig.route.fallbackChain,
+        ];
+  }
 
   const candidates: CandidateAttempt[] = [];
   for (const entry of orderedRouteEntries) {
-    const modelIds = buildCandidateModelsForProvider(
+    if (params.deadlineAtMs - Date.now() < 200) {
+      preflightReasons.push("Overall execution budget exhausted before candidate discovery.");
+      break;
+    }
+
+    let modelIds = buildCandidateModelsForProvider(
       entry.provider,
       entry.model,
       params.capability
@@ -194,8 +323,18 @@ async function buildExecutionCandidates(params: {
       });
       if (!catalog.ok && catalog.error) {
         preflightReasons.push(
-          `${entry.provider} catalog check warning: ${catalog.error}`
+          `${entry.provider} catalog check warning: ${sanitizeExternalErrorMessage(catalog.error)}`
         );
+      } else if (catalog.ok) {
+        const dynamicFallbacks =
+          await resolveCatalogVerifiedFallbackModelsForProvider(
+            entry.provider,
+            params.capability,
+            { preferredModel: entry.model, limit: 6 }
+          );
+        if (dynamicFallbacks.length > 0) {
+          modelIds = dynamicFallbacks;
+        }
       }
     }
 
@@ -222,13 +361,14 @@ async function buildExecutionCandidates(params: {
     }
   }
 
-  return { candidates, preflightReasons };
+  return { candidates, preflightReasons, isMockOverride: false };
 }
 
 /**
  * Executes a structured object or text inference call through Vercel AI SDK v7
- * with strict Zod validation, bounded tool steps, per-attempt timeout, retries,
- * and automatic runtime provider/model fallback.
+ * with strict Zod validation, bounded tool steps, output token limits,
+ * caller cancellation, error classification, overall execution deadline, and
+ * strict isolation between mock test runs and live provider health verification.
  */
 export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
   capability: AICapability;
@@ -239,8 +379,12 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
   tools?: ToolSet;
   maxSteps?: number;
   maxRetries?: number;
+  maxOutputTokens?: number;
   timeoutMs?: number;
+  abortSignal?: AbortSignal;
   temperature?: number;
+  targetProvider?: AIProviderId;
+  disableFallback?: boolean;
   overrideModels?: AIModelOverrideEntry[];
   verifyCatalog?: boolean;
 }): Promise<ExecuteAICallResult<z.infer<TSchema>>> {
@@ -255,24 +399,19 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
     }
   })();
 
-  const maxSteps = params.maxSteps ?? safeEnv?.AI_MAX_STEPS ?? 6;
-  const maxRetries = params.maxRetries ?? safeEnv?.AI_MAX_RETRIES ?? 1;
-  const timeoutMs =
+  const maxSteps = Math.min(Math.max(params.maxSteps ?? safeEnv?.AI_MAX_STEPS ?? 6, 1), 12);
+  const maxRetries = Math.min(Math.max(params.maxRetries ?? safeEnv?.AI_MAX_RETRIES ?? 1, 0), 3);
+  const maxOutputTokens = Math.min(Math.max(params.maxOutputTokens ?? 1400, 128), 4096);
+  const overallTimeoutMs =
     params.timeoutMs ?? safeEnv?.AI_REQUEST_TIMEOUT_MS ?? 30_000;
   const startedAt = Date.now();
+  const deadlineAtMs = startedAt + overallTimeoutMs;
 
-  const { candidates, preflightReasons } = await buildExecutionCandidates({
-    capability: params.capability,
-    overrideModels: params.overrideModels,
-    verifyCatalog: params.verifyCatalog,
-  });
-
-  const fallbackReasons = [...preflightReasons];
-
-  if (candidates.length === 0) {
+  if (params.abortSignal?.aborted) {
     return {
       ok: false,
       executionMode: "deterministic",
+      isMockedTest: Boolean(params.overrideModels?.length),
       executedProvider: "deterministic",
       executedModelId: "deterministic-v1",
       output: null,
@@ -280,19 +419,102 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
       usage: null,
       toolCalls: [],
       stepsCount: 0,
+      attemptEvents: [],
+      fallbackReasons: ["Request aborted by caller before execution started."],
+      latencyMs: Date.now() - startedAt,
+      errorCategory: "aborted",
+      errorMessage: "Request aborted by caller.",
+    };
+  }
+
+  const { candidates, preflightReasons, isMockOverride } =
+    await buildExecutionCandidates({
+      capability: params.capability,
+      overrideModels: params.overrideModels,
+      verifyCatalog: params.verifyCatalog,
+      targetProvider: params.targetProvider,
+      disableFallback: params.disableFallback,
+      deadlineAtMs,
+    });
+
+  const fallbackReasons = [...preflightReasons];
+  const attemptEvents: AttemptExecutionTrace[] = [];
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      executionMode: "deterministic",
+      isMockedTest: isMockOverride,
+      executedProvider: "deterministic",
+      executedModelId: "deterministic-v1",
+      output: null,
+      text: null,
+      usage: null,
+      toolCalls: [],
+      stepsCount: 0,
+      attemptEvents,
       fallbackReasons,
       latencyMs: Date.now() - startedAt,
       errorMessage: fallbackReasons[0] ?? "No eligible AI provider configured.",
     };
   }
 
-  for (const candidate of candidates) {
+  const failedAuthProviders = new Set<AIProviderId>();
+  let lastErrorCategory: AIErrorCategory | undefined;
+
+  for (let i = 0; i < candidates.length; i++) {
+    if (params.abortSignal?.aborted) {
+      lastErrorCategory = "aborted";
+      fallbackReasons.push("AI execution cancelled by caller signal; skipping fallbacks.");
+      break;
+    }
+
+    const candidate = candidates[i];
+    if (failedAuthProviders.has(candidate.provider)) {
+      fallbackReasons.push(
+        `Skipped ${candidate.provider} (${candidate.modelId}) after earlier auth failure.`
+      );
+      continue;
+    }
+
+    const remainingMs = deadlineAtMs - Date.now();
+    if (remainingMs < 150) {
+      lastErrorCategory = "timeout";
+      fallbackReasons.push(
+        `Overall inference deadline (${overallTimeoutMs}ms) exhausted before ${candidate.provider} (${candidate.modelId}).`
+      );
+      break;
+    }
+
+    const remainingCandidates = candidates.length - i;
+    const divisor =
+      remainingMs >= 9_000
+        ? Math.min(remainingCandidates, 3)
+        : Math.min(remainingCandidates, 2);
+    const perAttemptBudgetMs =
+      remainingCandidates > 1
+        ? Math.min(
+            remainingMs,
+            Math.max(150, Math.ceil(remainingMs / divisor))
+          )
+        : remainingMs;
+
+    const effectiveRetries =
+      perAttemptBudgetMs < 4000 || remainingCandidates > 1
+        ? 0
+        : Math.min(maxRetries, 1);
+
     const attemptStart = Date.now();
     try {
       const promptInput =
         params.messages !== undefined
           ? { messages: params.messages }
           : { prompt: params.prompt ?? "" };
+
+      const timeoutSignal = AbortSignal.timeout(perAttemptBudgetMs);
+      const combinedSignal = params.abortSignal
+        ? AbortSignal.any([params.abortSignal, timeoutSignal])
+        : timeoutSignal;
 
       const commonArgs = {
         model: candidate.model,
@@ -301,12 +523,13 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
         ...(params.tools
           ? {
               tools: params.tools,
-              stopWhen: stepCountIs(Math.max(1, maxSteps)),
+              stopWhen: stepCountIs(maxSteps),
             }
           : {}),
-        maxRetries,
+        maxOutputTokens,
+        maxRetries: effectiveRetries,
         temperature: params.temperature ?? 0.2,
-        abortSignal: AbortSignal.timeout(timeoutMs),
+        abortSignal: combinedSignal,
       };
 
       const result = params.schema
@@ -335,17 +558,28 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
           )
         : [];
 
-      recordRuntimeInferenceResult({
+      attemptEvents.push({
         provider: candidate.provider,
         modelId: candidate.modelId,
         ok: true,
-        verifiedAtIso: new Date().toISOString(),
         latencyMs: attemptLatency,
       });
 
+      // Mock adapters MUST never mark live provider health verification as passing
+      if (!isMockOverride) {
+        recordRuntimeInferenceResult({
+          provider: candidate.provider,
+          modelId: candidate.modelId,
+          ok: true,
+          verifiedAtIso: new Date().toISOString(),
+          latencyMs: attemptLatency,
+        });
+      }
+
       return {
         ok: true,
-        executionMode: "ai",
+        executionMode: isMockOverride ? "mock_test" : "ai",
+        isMockedTest: isMockOverride,
         executedProvider: candidate.provider,
         executedModelId: candidate.modelId,
         output: parsedOutput,
@@ -353,28 +587,58 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
         usage,
         toolCalls,
         stepsCount: Array.isArray(result.steps) ? result.steps.length : 1,
+        attemptEvents,
         fallbackReasons,
         latencyMs: Date.now() - startedAt,
       };
     } catch (err) {
-      const message = summarizeError(err);
-      fallbackReasons.push(
-        `${candidate.provider} (${candidate.modelId}) failed: ${message}`
-      );
-      recordRuntimeInferenceResult({
+      const classified = classifyAIError(err);
+      const attemptLatency = Date.now() - attemptStart;
+
+      // Distinguish external caller abort cleanly
+      if (params.abortSignal?.aborted) {
+        classified.category = "aborted";
+      }
+
+      lastErrorCategory = classified.category;
+      if (classified.category === "auth") {
+        failedAuthProviders.add(candidate.provider);
+      }
+
+      attemptEvents.push({
         provider: candidate.provider,
         modelId: candidate.modelId,
         ok: false,
-        verifiedAtIso: new Date().toISOString(),
-        latencyMs: Date.now() - attemptStart,
-        error: message,
+        latencyMs: attemptLatency,
+        errorCategory: classified.category,
+        errorMessage: classified.sanitizedMessage,
       });
+
+      fallbackReasons.push(
+        `${candidate.provider} (${candidate.modelId}) [${classified.category}] failed: ${classified.sanitizedMessage}`
+      );
+
+      if (!isMockOverride) {
+        recordRuntimeInferenceResult({
+          provider: candidate.provider,
+          modelId: candidate.modelId,
+          ok: false,
+          verifiedAtIso: new Date().toISOString(),
+          latencyMs: attemptLatency,
+          error: classified.sanitizedMessage,
+        });
+      }
+
+      if (params.abortSignal?.aborted) {
+        break;
+      }
     }
   }
 
   return {
     ok: false,
     executionMode: "deterministic",
+    isMockedTest: isMockOverride,
     executedProvider: "deterministic",
     executedModelId: "deterministic-v1",
     output: null,
@@ -382,8 +646,10 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
     usage: null,
     toolCalls: [],
     stepsCount: 0,
+    attemptEvents,
     fallbackReasons,
     latencyMs: Date.now() - startedAt,
+    errorCategory: lastErrorCategory,
     errorMessage:
       fallbackReasons[fallbackReasons.length - 1] ??
       "All configured AI providers failed; fell back to deterministic mode.",

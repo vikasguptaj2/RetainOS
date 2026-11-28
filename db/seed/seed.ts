@@ -459,11 +459,26 @@ export async function runSeed() {
   }
 
   // 6. Knowledge Base Documents & Chunks (no embeddings needed during initial seed)
+  const {
+    computeDocumentContentHash,
+    normalizeKnowledgeText,
+  } = await import("@/features/knowledge-base/chunking");
+
   for (const doc of SEED_KNOWLEDGE_DOCS) {
     const merchantId = merchantMap.get(doc.merchantKey)!;
     const productId = doc.productSlug
       ? (productMap.get(`${doc.merchantKey}:${doc.productSlug}`) ?? null)
       : null;
+
+    const normTitle = normalizeKnowledgeText(doc.title);
+    const normContent = normalizeKnowledgeText(doc.content);
+    const contentHash = computeDocumentContentHash({
+      merchantId,
+      productId,
+      sourceType: doc.sourceType,
+      title: normTitle,
+      content: normContent,
+    });
 
     const [docRow] = await db
       .insert(knowledgeDocuments)
@@ -472,16 +487,30 @@ export async function runSeed() {
         productId,
         sourceType: doc.sourceType,
         slug: doc.slug,
-        title: doc.title,
-        content: doc.content,
+        title: normTitle,
+        content: normContent,
         isPublished: true,
+        metadataJson: {
+          contentHash,
+          normalized: true,
+          isSyntheticDemoContent: true,
+          indexingStatus: "keyword_only",
+          indexedChunkHashes: {},
+        },
       })
       .onConflictDoUpdate({
         target: [knowledgeDocuments.merchantId, knowledgeDocuments.slug],
         set: {
-          title: doc.title,
-          content: doc.content,
+          title: normTitle,
+          content: normContent,
           productId,
+          metadataJson: {
+            contentHash,
+            normalized: true,
+            isSyntheticDemoContent: true,
+            indexingStatus: "keyword_only",
+            indexedChunkHashes: {},
+          },
           updatedAt: new Date(),
         },
       })
@@ -489,6 +518,8 @@ export async function runSeed() {
 
     for (let i = 0; i < doc.chunks.length; i++) {
       const ch = doc.chunks[i];
+      const normHeading = normalizeKnowledgeText(ch.heading);
+      const normChunkContent = normalizeKnowledgeText(ch.content);
       await db
         .insert(knowledgeChunks)
         .values({
@@ -496,15 +527,15 @@ export async function runSeed() {
           documentId: docRow.id,
           productId,
           chunkIndex: i,
-          heading: ch.heading,
-          content: ch.content,
-          tokenCount: Math.ceil(ch.content.split(/\s+/).length * 1.3),
+          heading: normHeading,
+          content: normChunkContent,
+          tokenCount: Math.ceil(normChunkContent.split(/\s+/).length * 1.3),
         })
         .onConflictDoUpdate({
           target: [knowledgeChunks.documentId, knowledgeChunks.chunkIndex],
           set: {
-            heading: ch.heading,
-            content: ch.content,
+            heading: normHeading,
+            content: normChunkContent,
             productId,
           },
         });

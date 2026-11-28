@@ -37,6 +37,7 @@ export interface TroubleshootingStep {
   instruction: string;
   expectedOutcome: string;
   sourceDocumentId?: string | null;
+  sourceChunkId?: string | null;
   sourceTitle?: string | null;
   retrievalMode?: string;
 }
