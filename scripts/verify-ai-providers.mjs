@@ -45,7 +45,7 @@ async function main() {
       AI_PRIMARY_PROVIDER: process.env.AI_PRIMARY_PROVIDER ?? "(default google)",
       AI_FALLBACK_PROVIDERS:
         process.env.AI_FALLBACK_PROVIDERS ?? "(default openrouter,groq,openai)",
-      AI_FALLBACK_ENABLED: process.env.AI_FALLBACK_ENABLED ?? "(default true)",
+      AI_FALLBACK_ENABLED: process.env.AI_FALLBACK_ENABLED ?? "(default false)",
       GOOGLE_GENERATIVE_AI_API_KEY: presence("GOOGLE_GENERATIVE_AI_API_KEY"),
       GEMINI_MODEL: process.env.GEMINI_MODEL ?? "(unset)",
       OPENROUTER_API_KEY: presence("OPENROUTER_API_KEY"),
@@ -128,44 +128,125 @@ async function main() {
       const probeGenCandidates = Array.from(
         new Set(
           [
-            "gemini-3.8-flash",
+            configuredGen && models.some((m) => m.id === configuredGen) ? configuredGen : null,
             "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
-            configuredGen && models.some((m) => m.id === configuredGen) ? configuredGen : null,
-            ...flashAndProModels,
           ].filter((id) => Boolean(id) && models.some((m) => m.id === id))
         )
-      ).slice(0, 4);
+      ).slice(0, 3);
+
+      const TINY_PNG_B64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABDQottAAAAABJRU5ErkJggg==";
+
+      async function probeGeminiModelCapabilities(genModel) {
+        const callGen = async (body) => {
+          const r = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${genModel}:generateContent`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "x-goog-api-key": apiKey,
+              },
+              body: JSON.stringify(body),
+            }
+          );
+          const d = await r.json().catch(() => null);
+          return { ok: r.ok, status: r.status, data: d };
+        };
+
+        const [textProbe, jsonProbe, toolProbe, visionProbe] = await Promise.all([
+          callGen({
+            contents: [{ parts: [{ text: "Respond with OK" }] }],
+            generationConfig: { maxOutputTokens: 16 },
+          }),
+          callGen({
+            contents: [{ parts: [{ text: 'Return JSON with status="ok".' }] }],
+            generationConfig: {
+              maxOutputTokens: 64,
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: "OBJECT",
+                properties: { status: { type: "STRING" } },
+                required: ["status"],
+              },
+            },
+          }),
+          callGen({
+            contents: [{ parts: [{ text: "Call lookup_window for sku AP-BUDS." }] }],
+            tools: [
+              {
+                functionDeclarations: [
+                  {
+                    name: "lookup_window",
+                    description: "Lookup return window days for a SKU.",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: { sku: { type: "STRING" } },
+                      required: ["sku"],
+                    },
+                  },
+                ],
+              },
+            ],
+            generationConfig: { maxOutputTokens: 64 },
+          }),
+          callGen({
+            contents: [
+              {
+                parts: [
+                  { text: "Describe if this PNG image is visible in one short sentence." },
+                  { inlineData: { mimeType: "image/png", data: TINY_PNG_B64 } },
+                ],
+              },
+            ],
+            generationConfig: { maxOutputTokens: 64 },
+          }),
+        ]);
+
+        const readParts = (d) => d?.candidates?.[0]?.content?.parts ?? [];
+        const readText = (d) =>
+          readParts(d)
+            .map((p) => p?.text ?? "")
+            .join("")
+            .trim() || null;
+
+        let jsonValid = false;
+        try {
+          const parsed = JSON.parse(readText(jsonProbe.data) ?? "");
+          jsonValid = parsed?.status === "ok";
+        } catch {
+          jsonValid = false;
+        }
+
+        const hasFunctionCall = readParts(toolProbe.data).some((p) =>
+          Boolean(p?.functionCall?.name)
+        );
+        const visionText = readText(visionProbe.data);
+
+        return {
+          model: genModel,
+          ok: textProbe.ok && Boolean(readText(textProbe.data)),
+          status: textProbe.status,
+          textPreview: readText(textProbe.data)?.slice(0, 40) ?? null,
+          error: textProbe.data?.error?.message ?? null,
+          capabilities: {
+            text: textProbe.ok && Boolean(readText(textProbe.data)),
+            structuredJson: jsonProbe.ok && jsonValid,
+            toolCalling: toolProbe.ok && hasFunctionCall,
+            vision: visionProbe.ok && Boolean(visionText),
+          },
+          capabilityStatuses: {
+            structuredJson: jsonProbe.status,
+            toolCalling: toolProbe.status,
+            vision: visionProbe.status,
+          },
+        };
+      }
 
       const generationProbes = [];
       for (const genModel of probeGenCandidates) {
-        const genRes = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${genModel}:generateContent`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "x-goog-api-key": apiKey,
-            },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: "Respond with OK" }] }],
-              generationConfig: { maxOutputTokens: 16 },
-            }),
-          }
-        );
-        const genData = await genRes.json().catch(() => null);
-        const candidateText =
-          genData?.candidates?.[0]?.content?.parts
-            ?.map((p) => p?.text ?? "")
-            .join("")
-            .trim() ?? null;
-        generationProbes.push({
-          model: genModel,
-          ok: genRes.ok && Boolean(candidateText),
-          status: genRes.status,
-          textPreview: candidateText ? candidateText.slice(0, 40) : null,
-          error: genData?.error?.message ?? null,
-        });
+        generationProbes.push(await probeGeminiModelCapabilities(genModel));
       }
 
       summary.providers.google = {

@@ -163,9 +163,17 @@ export function ReturnInitClient({
             />
           </div>
 
+          {submitting ? (
+            <div className="rounded-md border border-accent/25 bg-accent-soft/40 px-3.5 py-2.5 text-xs text-foreground">
+              Checking return eligibility, reviewing policy rules, and preparing your resolution workspace...
+            </div>
+          ) : null}
+
           <Button type="submit" size="lg" disabled={submitting} className="w-full">
             <RotateCcw className="h-4 w-4" />
-            {submitting ? "Checking Eligibility..." : "Continue to Resolution Workspace"}
+            {submitting
+              ? "Checking Return Eligibility & Preparing Steps..."
+              : "Continue to Resolution Workspace"}
           </Button>
         </form>
       </CardContent>

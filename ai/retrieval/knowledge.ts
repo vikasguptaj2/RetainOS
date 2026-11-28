@@ -60,14 +60,17 @@ export interface RetrieveKnowledgeOptions {
 }
 
 const FTS_STOP_WORDS = new Set([
-  "a", "about", "after", "an", "and", "any", "are", "as", "at", "be", "but", "by",
-  "can", "check", "device", "did", "do", "does", "even", "for", "from", "had",
-  "has", "have", "help", "how", "i", "if", "in", "into", "is", "issue", "it",
-  "item", "its", "just", "left", "me", "my", "no", "not", "of", "on", "or",
+  "a", "about", "after", "an", "and", "any", "are", "as", "at", "be", "broken",
+  "but", "by", "can", "cannot", "check", "device", "did", "do", "does",
+  "doesnt", "error", "errors", "even", "fail", "failed", "failing", "failure",
+  "failures", "for", "from", "had", "has", "have", "help", "how", "i", "if",
+  "in", "into", "is", "issue", "it", "item", "its", "just", "left",
+  "malfunction", "malfunctioning", "me", "my", "no", "not", "of", "on", "or",
   "our", "out", "please", "problem", "product", "right", "so", "some", "still",
-  "that", "the", "their", "them", "then", "there", "these", "they", "this",
-  "to", "too", "unit", "up", "us", "was", "we", "were", "what", "when", "where",
-  "which", "who", "why", "will", "with", "wont", "you", "your",
+  "stopped", "that", "the", "their", "them", "then", "there", "these", "they",
+  "this", "to", "too", "unable", "unit", "up", "us", "was", "we", "were",
+  "what", "when", "where", "which", "who", "why", "will", "with", "wont",
+  "working", "you", "your",
 ]);
 
 function buildFtsQueryExpressions(cleanQuery: string) {
@@ -116,7 +119,7 @@ export async function retrieveKnowledgeWithMetadata(
     Math.max(params.candidateLimit ?? maxResults * 3, maxResults, 12),
     40
   );
-  const minVectorSimilarity = params.minVectorSimilarity ?? 0.4;
+  const minVectorSimilarity = params.minVectorSimilarity ?? 0.58;
   const minFtsScore = params.minFtsScore ?? 0.001;
   const requestedMode = params.mode ?? "auto";
   const cleanQuery = params.queryText.trim();

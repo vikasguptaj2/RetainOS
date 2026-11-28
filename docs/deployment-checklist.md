@@ -1,7 +1,7 @@
 # RetainOS — Vercel Deployment & Production Checklist
 
 ## 1. Vercel Project Configuration
-- **Root Directory:** Set Vercel Root Directory to `retain` (`vercel.json` configures `framework: "nextjs"` and `maxDuration: 45` on `app/**/*.tsx` and `app/api/**/*.ts`).
+- **Root Directory:** Leave Vercel Root Directory at repository root (`./`, where `package.json`, `app/`, and `vercel.json` reside; `vercel.json` configures `framework: "nextjs"` and `maxDuration: 45` on `app/**/*.tsx` and `app/api/**/*.ts`).
 - **Build & Install Commands:** Standard `pnpm install --frozen-lockfile` and `pnpm build` (`next build`).
 - **Function Execution Limits:** Server Actions and AI API routes run under `maxDuration = 45` seconds (`AI_REQUEST_TIMEOUT_MS=30000` provides an overall deadline across provider attempts and retries so AI calls finish cleanly within serverless bounds).
 

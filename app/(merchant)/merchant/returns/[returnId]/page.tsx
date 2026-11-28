@@ -264,14 +264,22 @@ async function MerchantReturnDetailContent({
                   No automated assessment records created for this return yet.
                 </p>
               ) : (
-                assessments.map((a) => (
+                assessments.map((a) => {
+                  const linkedSession = a.aiSessionId
+                    ? aiSessions.find((s) => s.id === a.aiSessionId) ?? null
+                    : null;
+                  return (
                   <div
                     key={a.id}
                     className="rounded-md border border-border bg-surface-muted/30 p-3.5 space-y-2 text-xs"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <Badge tone="neutral">source: {a.source}</Badge>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge tone={a.source === "ai" ? "accent" : "neutral"}>
+                          {a.source === "ai"
+                            ? `AI Vision${linkedSession ? ` · ${linkedSession.provider}/${linkedSession.modelId}` : ""}`
+                            : `source: ${a.source}`}
+                        </Badge>
                         <Badge tone={a.requiresManualReview ? "warning" : "success"}>
                           {a.requiresManualReview ? "Manual Review" : "Auto-Triaged"}
                         </Badge>
@@ -303,7 +311,8 @@ async function MerchantReturnDetailContent({
                       {a.uncertaintyNotes}
                     </p>
                   </div>
-                ))
+                  );
+                })
               )}
             </CardContent>
           </Card>
@@ -487,13 +496,36 @@ async function MerchantReturnDetailContent({
                         </p>
                       ) : null}
 
-                      {fallbackReason && executionMode !== "ai" ? (
+                      {fallbackReason && !/^Pending\b/i.test(fallbackReason) ? (
                         <p className="text-[11px] text-muted-foreground">
                           <span className="font-semibold text-foreground">
-                            Fallback reason:{" "}
+                            {executionMode === "ai"
+                              ? "Model fallback note: "
+                              : "Fallback reason: "}
                           </span>
                           {fallbackReason}
                         </p>
+                      ) : null}
+
+                      {Array.isArray(session.inputSummaryJson?.retrievedReferences) &&
+                      session.inputSummaryJson.retrievedReferences.length > 0 ? (
+                        <div className="text-[11px] text-muted-foreground">
+                          <span className="font-semibold text-foreground">
+                            Retrieved sources:{" "}
+                          </span>
+                          {(
+                            session.inputSummaryJson.retrievedReferences as Array<{
+                              title?: string;
+                              retrievalMode?: string;
+                            }>
+                          )
+                            .slice(0, 4)
+                            .map(
+                              (ref) =>
+                                `${ref.title ?? "Doc"} (${ref.retrievalMode ?? "rag"})`
+                            )
+                            .join(" · ")}
+                        </div>
                       ) : null}
 
                       {session.toolEvents.length > 0 ? (

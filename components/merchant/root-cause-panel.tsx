@@ -115,6 +115,12 @@ export function RootCausePanel({
         </Button>
       </div>
 
+      {isPending ? (
+        <div className="rounded-md border border-border bg-surface-muted/50 px-3.5 py-2 text-xs text-muted-foreground">
+          Computing authoritative SKU statistics and generating grounded AI hypotheses...
+        </div>
+      ) : null}
+
       {banner ? <FormBanner tone={banner.tone} message={banner.text} /> : null}
 
       {findings.length === 0 ? (
@@ -166,7 +172,13 @@ export function RootCausePanel({
                         }
                       >
                         {finding.sourceMode === "ai"
-                          ? `AI Synthesis${aiHypothesis?.provider ? ` (${aiHypothesis.provider})` : ""}`
+                          ? `AI Synthesis${
+                              aiHypothesis?.provider
+                                ? ` (${aiHypothesis.provider}${
+                                    aiHypothesis.modelId ? `/${aiHypothesis.modelId}` : ""
+                                  })`
+                                : ""
+                            }`
                           : aiHypothesis?.isMockedTest
                             ? "Mock Test Hypothesis"
                             : "SQL Calculated Only"}

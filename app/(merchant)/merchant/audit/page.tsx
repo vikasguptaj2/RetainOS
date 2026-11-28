@@ -141,9 +141,29 @@ async function MerchantAuditContent() {
                         <p className="text-foreground">
                           {s.decisionSummary ?? "—"}
                         </p>
-                        {s.fallbackReason && s.executionMode !== "ai" ? (
+                        {Array.isArray(s.inputSummaryJson?.retrievedReferences) &&
+                        s.inputSummaryJson.retrievedReferences.length > 0 ? (
                           <p className="text-[11px] text-muted-foreground">
-                            Fallback: {s.fallbackReason}
+                            Sources:{" "}
+                            {(
+                              s.inputSummaryJson.retrievedReferences as Array<{
+                                title?: string;
+                                retrievalMode?: string;
+                              }>
+                            )
+                              .slice(0, 3)
+                              .map(
+                                (r) =>
+                                  `${r.title ?? "Manual"} (${r.retrievalMode ?? "rag"})`
+                              )
+                              .join(" · ")}
+                          </p>
+                        ) : null}
+                        {s.fallbackReason &&
+                        !/^Pending\b/i.test(s.fallbackReason) ? (
+                          <p className="text-[11px] text-muted-foreground">
+                            {s.executionMode === "ai" ? "Routing Note: " : "Fallback: "}
+                            {s.fallbackReason}
                           </p>
                         ) : null}
                       </td>

@@ -11,6 +11,7 @@ import {
 } from "@/lib/env/server";
 import { resolveAICapability } from "@/ai/providers/registry";
 import {
+  getModelCooldownSnapshots,
   getRecordedInferenceStatuses,
   resolveCatalogVerifiedModelForProvider,
   verifyProviderModelCatalog,
@@ -229,6 +230,7 @@ export async function GET(request: NextRequest) {
           ...s,
           ...(s.error ? { error: sanitizeExternalErrorMessage(s.error) } : {}),
         })),
+        modelCooldowns: getModelCooldownSnapshots(),
         ...(catalogChecks.length > 0 ? { catalogChecks } : {}),
         ...(providerProbes.length > 0 ? { providerProbes } : {}),
         ...(embeddingProbes.length > 0 ? { embeddingProbes } : {}),
@@ -238,6 +240,8 @@ export async function GET(request: NextRequest) {
         textPrimary: textRoute.selectedProvider,
         visionPrimary: visionRoute.selectedProvider,
         fallbackEnabled: env.AI_FALLBACK_ENABLED,
+        crossProviderFallbackEnabled: textRoute.crossProviderFallbackEnabled,
+        sameProviderModelFallbackEnabled: true,
       },
       embedding: {
         configured: Boolean(embeddingCreds),

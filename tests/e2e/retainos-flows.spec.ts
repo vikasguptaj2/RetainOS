@@ -414,6 +414,11 @@ test.describe("RetainOS E2E Stabilization & Runtime Workflows", () => {
       page.getByRole("heading", { name: "Catalog & Inventory Control" })
     ).toBeVisible();
 
+    await page.goto("/merchant/knowledge");
+    await expect(
+      page.getByRole("heading", { name: /Product Knowledge Base/i })
+    ).toBeVisible();
+
     await page.goto("/merchant/settings");
     await expect(
       page.getByRole("heading", { name: /Merchant Account Settings/i })

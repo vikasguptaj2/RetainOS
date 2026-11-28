@@ -31,6 +31,7 @@ import { sanitizeExternalErrorMessage } from "@/lib/security/error-sanitizer";
 export type AIErrorCategory =
   | "auth"
   | "model_not_found"
+  | "quota_exhausted"
   | "rate_limit"
   | "timeout"
   | "aborted"
@@ -78,6 +79,8 @@ export interface ExecuteAICallResult<TOutput> {
   isMockedTest: boolean;
   executedProvider: AIProviderId | "deterministic";
   executedModelId: string;
+  crossProviderFallbackEnabled: boolean;
+  sameProviderModelFallbackEnabled: boolean;
   output: TOutput | null;
   text: string | null;
   usage: NormalizedTokenUsage | null;
@@ -127,10 +130,23 @@ export function classifyAIError(err: unknown): ClassifiedAIError {
   }
   if (
     statusCode === 429 ||
-    statusCode === 503 ||
-    /\b(429|503|rate limit|quota exceeded|resource_exhausted|quota|too many requests|high demand|overloaded|service unavailable)\b/i.test(
+    /\b(429|rate limit|quota exceeded|resource_exhausted|quota|too many requests)\b/i.test(
       lower
     )
+  ) {
+    const isDailyExhausted =
+      /per day|daily|requests per day|free_tier_requests|limit:\s*(?:0|20)\b|retry in \d+h/i.test(
+        lower
+      );
+    return {
+      category: isDailyExhausted ? "quota_exhausted" : "rate_limit",
+      retryable: !isDailyExhausted,
+      sanitizedMessage,
+    };
+  }
+  if (
+    statusCode === 503 ||
+    /\b(503|high demand|overloaded|service unavailable)\b/i.test(lower)
   ) {
     return { category: "rate_limit", retryable: true, sanitizedMessage };
   }
@@ -233,7 +249,8 @@ async function buildExecutionCandidates(params: {
   overrideModels?: AIModelOverrideEntry[];
   verifyCatalog?: boolean;
   targetProvider?: AIProviderId;
-  disableFallback?: boolean;
+  allowCrossProviderFallback: boolean;
+  allowSameProviderModelFallback: boolean;
   deadlineAtMs: number;
 }): Promise<{
   candidates: CandidateAttempt[];
@@ -281,19 +298,19 @@ async function buildExecutionCandidates(params: {
       return { candidates: [], preflightReasons, isMockOverride: false };
     }
 
-    orderedRouteEntries = params.disableFallback
+    orderedRouteEntries = params.allowCrossProviderFallback
       ? [
           {
             provider: aiConfig.route.selectedProvider as AIProviderId,
             model: aiConfig.route.selectedModelId,
           },
+          ...aiConfig.route.fallbackChain,
         ]
       : [
           {
             provider: aiConfig.route.selectedProvider as AIProviderId,
             model: aiConfig.route.selectedModelId,
           },
-          ...aiConfig.route.fallbackChain,
         ];
   }
 
@@ -304,11 +321,13 @@ async function buildExecutionCandidates(params: {
       break;
     }
 
-    let modelIds = buildCandidateModelsForProvider(
-      entry.provider,
-      entry.model,
-      params.capability
-    );
+    let modelIds = params.allowSameProviderModelFallback
+      ? buildCandidateModelsForProvider(
+          entry.provider,
+          entry.model,
+          params.capability
+        )
+      : [entry.model.trim()].filter((m) => m.length > 0);
     if (modelIds.length === 0) {
       preflightReasons.push(
         `No compatible models for ${entry.provider} (${params.capability}).`
@@ -318,14 +337,20 @@ async function buildExecutionCandidates(params: {
 
     let catalog = null;
     if (params.verifyCatalog !== false) {
+      const remainingBeforeCatalogMs = params.deadlineAtMs - Date.now();
+      const catalogTimeoutMs = Math.min(
+        12_000,
+        Math.max(2_500, Math.floor(remainingBeforeCatalogMs * 0.35))
+      );
       catalog = await verifyProviderModelCatalog(entry.provider, {
         configuredModelOverride: entry.model,
+        timeoutMs: catalogTimeoutMs,
       });
       if (!catalog.ok && catalog.error) {
         preflightReasons.push(
           `${entry.provider} catalog check warning: ${sanitizeExternalErrorMessage(catalog.error)}`
         );
-      } else if (catalog.ok) {
+      } else if (catalog.ok && params.allowSameProviderModelFallback) {
         const dynamicFallbacks =
           await resolveCatalogVerifiedFallbackModelsForProvider(
             entry.provider,
@@ -384,7 +409,9 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
   abortSignal?: AbortSignal;
   temperature?: number;
   targetProvider?: AIProviderId;
+  /** Disables cross-provider fallback (preserves compatible same-provider model fallback unless disableSameProviderFallback=true). */
   disableFallback?: boolean;
+  disableSameProviderFallback?: boolean;
   overrideModels?: AIModelOverrideEntry[];
   verifyCatalog?: boolean;
 }): Promise<ExecuteAICallResult<z.infer<TSchema>>> {
@@ -404,6 +431,10 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
   const maxOutputTokens = Math.min(Math.max(params.maxOutputTokens ?? 1400, 128), 4096);
   const overallTimeoutMs =
     params.timeoutMs ?? safeEnv?.AI_REQUEST_TIMEOUT_MS ?? 30_000;
+  const allowCrossProviderFallback = Boolean(
+    safeEnv?.AI_FALLBACK_ENABLED && !params.disableFallback && !params.targetProvider
+  );
+  const allowSameProviderModelFallback = !params.disableSameProviderFallback;
   const startedAt = Date.now();
   const deadlineAtMs = startedAt + overallTimeoutMs;
 
@@ -414,6 +445,8 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
       isMockedTest: Boolean(params.overrideModels?.length),
       executedProvider: "deterministic",
       executedModelId: "deterministic-v1",
+      crossProviderFallbackEnabled: allowCrossProviderFallback,
+      sameProviderModelFallbackEnabled: allowSameProviderModelFallback,
       output: null,
       text: null,
       usage: null,
@@ -433,7 +466,8 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
       overrideModels: params.overrideModels,
       verifyCatalog: params.verifyCatalog,
       targetProvider: params.targetProvider,
-      disableFallback: params.disableFallback,
+      allowCrossProviderFallback,
+      allowSameProviderModelFallback,
       deadlineAtMs,
     });
 
@@ -447,6 +481,8 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
       isMockedTest: isMockOverride,
       executedProvider: "deterministic",
       executedModelId: "deterministic-v1",
+      crossProviderFallbackEnabled: allowCrossProviderFallback,
+      sameProviderModelFallbackEnabled: allowSameProviderModelFallback,
       output: null,
       text: null,
       usage: null,
@@ -488,9 +524,11 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
 
     const remainingCandidates = candidates.length - i;
     const divisor =
-      remainingMs >= 9_000
-        ? Math.min(remainingCandidates, 3)
-        : Math.min(remainingCandidates, 2);
+      remainingCandidates <= 1
+        ? 1
+        : i === 0 || remainingMs < 9_000
+          ? 2
+          : Math.min(remainingCandidates, 3);
     const perAttemptBudgetMs =
       remainingCandidates > 1
         ? Math.min(
@@ -582,6 +620,8 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
         isMockedTest: isMockOverride,
         executedProvider: candidate.provider,
         executedModelId: candidate.modelId,
+        crossProviderFallbackEnabled: allowCrossProviderFallback,
+        sameProviderModelFallbackEnabled: allowSameProviderModelFallback,
         output: parsedOutput,
         text: result.text || null,
         usage,
@@ -641,6 +681,8 @@ export async function executeAIInference<TSchema extends z.ZodTypeAny>(params: {
     isMockedTest: isMockOverride,
     executedProvider: "deterministic",
     executedModelId: "deterministic-v1",
+    crossProviderFallbackEnabled: allowCrossProviderFallback,
+    sameProviderModelFallbackEnabled: allowSameProviderModelFallback,
     output: null,
     text: null,
     usage: null,

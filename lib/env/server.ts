@@ -28,7 +28,7 @@ const serverEnvSchema = z.object({
   AI_FALLBACK_PROVIDERS: z.string().default("openrouter,groq,openai"),
   AI_FALLBACK_ENABLED: z
     .enum(["true", "false"])
-    .default("true")
+    .default("false")
     .transform((v) => v === "true"),
   AI_MAX_STEPS: z.coerce.number().int().min(1).max(20).default(6),
   AI_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(1),
@@ -101,7 +101,7 @@ export function getProviderCredentials(provider: AIProviderName): {
       if (!env.GOOGLE_GENERATIVE_AI_API_KEY) return null;
       return {
         apiKey: env.GOOGLE_GENERATIVE_AI_API_KEY,
-        model: env.GEMINI_MODEL ?? "gemini-2.5-flash",
+        model: env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
       };
     case "openrouter":
       if (!env.OPENROUTER_API_KEY) return null;
@@ -188,7 +188,7 @@ export function getConfiguredProvidersStatus(): Record<
     google: {
       configured: Boolean(env.GOOGLE_GENERATIVE_AI_API_KEY),
       configuredModel: env.GOOGLE_GENERATIVE_AI_API_KEY
-        ? (env.GEMINI_MODEL ?? "gemini-2.5-flash")
+        ? (env.GEMINI_MODEL ?? "gemini-3.5-flash-lite")
         : null,
     },
     openrouter: {

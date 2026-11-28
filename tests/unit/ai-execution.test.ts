@@ -12,7 +12,10 @@ import {
   extractTokenUsage,
 } from "@/ai/providers/execution";
 import {
+  getModelCooldownEntry,
+  getModelCooldownSnapshots,
   getRecordedInferenceStatuses,
+  recordRuntimeInferenceResult,
   resetModelVerificationCachesForTests,
 } from "@/ai/providers/model-verification";
 import {
@@ -89,7 +92,7 @@ describe("P1 AI Execution Infrastructure & Hybrid RAG Units", () => {
 
     expect(
       buildCandidateModelsForProvider("google", "gemini-3.8-flash", "text")
-    ).toEqual(["gemini-3.8-flash", "gemini-2.5-flash"]);
+    ).toEqual(["gemini-3.8-flash", "gemini-3.5-flash-lite"]);
   });
 
   it("extracts normalized token usage metrics cleanly", () => {
@@ -470,10 +473,28 @@ describe("P1 AI Execution Infrastructure & Hybrid RAG Units", () => {
     ).toBe(false);
   });
 
-  it("classifies upstream errors cleanly and redacts sensitive cost/auth fields from telemetry JSON", () => {
+  it("classifies upstream errors cleanly, distinguishes daily quota from temporary rate limits, and redacts sensitive fields", () => {
     expect(classifyAIError(new Error("HTTP 401 unauthorized api key")).category).toBe("auth");
+    expect(classifyAIError(new Error("HTTP 429 rate limited")).category).toBe("rate_limit");
     expect(classifyAIError(new Error("HTTP 429 rate limited")).retryable).toBe(true);
+    const dailyQuotaErr = classifyAIError(
+      new Error(
+        "HTTP 429 Quota exceeded for metric: generate_content_free_tier_requests, limit: 20, requests per day. Please retry in 22h"
+      )
+    );
+    expect(dailyQuotaErr.category).toBe("quota_exhausted");
+    expect(dailyQuotaErr.retryable).toBe(false);
     expect(classifyAIError(new Error("model not found")).category).toBe("model_not_found");
+
+    recordRuntimeInferenceResult({
+      provider: "google",
+      modelId: "gemini-3.8-flash",
+      ok: false,
+      verifiedAtIso: new Date().toISOString(),
+      error: "limit: 20 Generate content requests per day limit exceeded",
+    });
+    expect(getModelCooldownEntry("google", "gemini-3.8-flash")?.kind).toBe("daily_quota");
+    expect(getModelCooldownSnapshots()).toHaveLength(1);
 
     const redacted = redactSensitiveRecord({
       provider: "google",

@@ -25,10 +25,10 @@ export const VERIFIED_DEFAULT_MODELS: Record<
   }
 > = {
   google: {
-    text: "gemini-2.5-flash",
-    vision: "gemini-2.5-flash",
-    structured_output: "gemini-2.5-flash",
-    tool_calling: "gemini-2.5-flash",
+    text: "gemini-3.5-flash-lite",
+    vision: "gemini-3.5-flash-lite",
+    structured_output: "gemini-3.5-flash-lite",
+    tool_calling: "gemini-3.5-flash-lite",
     embeddings: "gemini-embedding-001",
   },
   openrouter: {
@@ -201,6 +201,7 @@ export interface AICapabilityResolution {
   mode: "provider_ready" | "deterministic_fallback";
   selectedProvider: AIProviderId | "deterministic";
   selectedModelId: string;
+  crossProviderFallbackEnabled: boolean;
   fallbackChain: Array<{ provider: AIProviderId; model: string }>;
   reason: string;
 }
@@ -240,6 +241,7 @@ export function selectAICapabilityRoute(params: {
       mode: "deterministic_fallback",
       selectedProvider: "deterministic",
       selectedModelId: "deterministic-v1",
+      crossProviderFallbackEnabled: false,
       fallbackChain: [],
       reason: `No API credentials configured for capability "${params.capability}"; using deterministic engine.`,
     };
@@ -251,6 +253,7 @@ export function selectAICapabilityRoute(params: {
     mode: "provider_ready",
     selectedProvider: selected.provider,
     selectedModelId: selected.model,
+    crossProviderFallbackEnabled: fallbacks.length > 0,
     fallbackChain: fallbacks,
     reason: `Selected ${selected.provider} (${selected.model}) for capability "${params.capability}".`,
   };

@@ -22,9 +22,9 @@ const PILLARS = [
   },
   {
     icon: LifeBuoy,
-    title: "Manual-Grounded Troubleshooting",
+    title: "Manual-Grounded Hybrid RAG Troubleshooting",
     description:
-      "Searches product manuals and troubleshooting guides via PostgreSQL full-text search (with pgvector HNSW ready) in up to 3 skippable steps before refund or exchange.",
+      "Searches product manuals and troubleshooting guides via 1536d pgvector semantic similarity fused with PostgreSQL full-text search (RRF) in up to 3 skippable steps before refund or exchange.",
   },
   {
     icon: GitCompareArrows,
@@ -65,7 +65,7 @@ const PIPELINE_STEPS = [
   },
   {
     stage: "03 · Guided Troubleshooting",
-    detail: "Retrieves up to 3 manual steps via FTS; customer can resolve or skip anytime.",
+    detail: "Retrieves up to 3 grounded steps via Hybrid RAG; customer can resolve or skip anytime.",
     status: "Max 3 Steps",
   },
   {

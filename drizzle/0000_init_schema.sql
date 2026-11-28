@@ -1,4 +1,4 @@
-``1	CREATE TYPE "public"."ai_session_status" AS ENUM('active', 'completed', 'failed', 'escalated');--> statement-breakpoint
+CREATE TYPE "public"."ai_session_status" AS ENUM('active', 'completed', 'failed', 'escalated');--> statement-breakpoint
 CREATE TYPE "public"."assessment_source" AS ENUM('deterministic', 'manual', 'ai');--> statement-breakpoint
 CREATE TYPE "public"."evidence_status" AS ENUM('uploaded', 'verified', 'rejected', 'deleted');--> statement-breakpoint
 CREATE TYPE "public"."exchange_offer_status" AS ENUM('pending', 'accepted', 'rejected', 'expired', 'cancelled');--> statement-breakpoint

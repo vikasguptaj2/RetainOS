@@ -41,6 +41,13 @@ describe.skipIf(!databaseUrl)(
     let actorProfileId = "";
     let testMerchantId = "";
     let testProductId = "";
+    let apexChunksBefore: Array<{
+      id: string;
+      embedding_model: string | null;
+      embedding_dimensions: number | null;
+      has_embedding: boolean;
+      embedding_md5: string | null;
+    }> = [];
 
     beforeAll(async () => {
       sql = postgres(databaseUrl!, {
@@ -53,6 +60,19 @@ describe.skipIf(!databaseUrl)(
         select id from public.merchants where slug = 'apexpulse' limit 1
       `;
       apexMerchantId = merchantRow?.id ?? "";
+
+      apexChunksBefore = await sql<typeof apexChunksBefore>`
+        select
+          kc.id::text as id,
+          kc.embedding_model,
+          kc.embedding_dimensions,
+          (kc.embedding is not null) as has_embedding,
+          case when kc.embedding is not null then md5(kc.embedding::text) else null end as embedding_md5
+        from public.knowledge_chunks kc
+        join public.knowledge_documents kd on kd.id = kc.document_id
+        where kd.merchant_id = ${apexMerchantId}
+        order by kc.id
+      `;
 
       const [memberRow] = await sql<Array<{ profile_id: string }>>`
         select profile_id from public.merchant_members where merchant_id = ${apexMerchantId} limit 1
@@ -434,17 +454,29 @@ describe.skipIf(!databaseUrl)(
       expect(offTopic.retrievalMode).toBe("insufficient_knowledge");
       expect(offTopic.matches).toHaveLength(0);
 
-      // Confirm seeded synthetic demo docs on ApexPulse remain untouched with 0 mock vectors
+      // Confirm seeded ApexPulse knowledge chunks remain completely isolated and unchanged
+      // (preserving real provider embeddings when indexed, or unindexed state prior to indexing, with zero mock vectors)
       const demoStats = await getMerchantKnowledgeIndexStats(apexMerchantId);
-      const demoEmbeddedRows = await sql<Array<{ count: number }>>`
-        select count(*)::int as count
+      const apexChunksAfter = await sql<typeof apexChunksBefore>`
+        select
+          kc.id::text as id,
+          kc.embedding_model,
+          kc.embedding_dimensions,
+          (kc.embedding is not null) as has_embedding,
+          case when kc.embedding is not null then md5(kc.embedding::text) else null end as embedding_md5
         from public.knowledge_chunks kc
         join public.knowledge_documents kd on kd.id = kc.document_id
         where kd.merchant_id = ${apexMerchantId}
-          and coalesce(kd.metadata_json->>'isSyntheticDemoContent', 'false') = 'true'
-          and kc.embedding is not null
+        order by kc.id
       `;
-      expect(demoEmbeddedRows[0]?.count ?? 0).toBe(0);
+      expect(apexChunksAfter).toEqual(apexChunksBefore);
+      expect(
+        apexChunksAfter.every(
+          (chunk) =>
+            !chunk.embedding_model ||
+            !chunk.embedding_model.toLowerCase().includes("mock")
+        )
+      ).toBe(true);
       expect(demoStats.totalDocuments).toBeGreaterThanOrEqual(6);
     });
   }

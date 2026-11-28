@@ -215,6 +215,9 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
     fallbackReasons?: string[];
   } | null;
 
+  const latestEvidenceTelemetry = aiTelemetry.find(
+    (t) => t.engineName === "evidence_assessment"
+  );
   const latestTroubleshootTelemetry = aiTelemetry.find(
     (t) => t.engineName === "troubleshooting"
   );
@@ -230,6 +233,7 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
     );
 
   const [busy, setBusy] = useState(false);
+  const [actionStage, setActionStage] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [caption, setCaption] = useState("");
   const [feedbackNote, setFeedbackNote] = useState("");
@@ -260,7 +264,7 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
       formData.append("file", prepared);
       if (caption.trim()) formData.append("caption", caption.trim());
 
-      setUploadProgress("Uploading to private return-evidence bucket...");
+      setUploadProgress("Uploading privately & inspecting uploaded evidence...");
       const res = await fetch("/api/evidence/upload", {
         method: "POST",
         body: formData,
@@ -305,6 +309,15 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
     action: "request_steps" | "confirm_resolved" | "mark_unresolved" | "skip"
   ) {
     setBusy(true);
+    setActionStage(
+      action === "request_steps"
+        ? "Searching product documentation & preparing next guided step..."
+        : action === "confirm_resolved"
+          ? "Confirming resolution and recording avoided return outcome..."
+          : action === "skip"
+            ? "Checking available replacements, validating exchange eligibility & preparing recommendations..."
+            : "Checking alternative resolution paths..."
+    );
     setError(null);
     setSuccess(null);
     const res = await submitTroubleshootingAction({
@@ -313,6 +326,7 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
       customerFeedback: feedbackNote.trim() || undefined,
     });
     setBusy(false);
+    setActionStage(null);
     if (res.error) {
       setError(res.error);
       return;
@@ -326,15 +340,20 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
 
   async function handleLoadExchanges() {
     setBusy(true);
+    setActionStage(
+      "Checking available replacements, validating exchange eligibility & preparing recommendations..."
+    );
     setError(null);
     const res = await loadExchangeOffersAction(ret.id);
     setBusy(false);
+    setActionStage(null);
     if (res.error) setError(res.error);
     else router.refresh();
   }
 
   async function handleAcceptOffer(offerId: string) {
     setBusy(true);
+    setActionStage("Locking replacement inventory & confirming exchange order...");
     setError(null);
     const key = buildClientIdempotencyKey(offerId);
     const res = await acceptExchangeOfferAction({
@@ -343,6 +362,7 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
       idempotencyKey: key,
     });
     setBusy(false);
+    setActionStage(null);
     if (res.error) {
       setError(res.error);
       return;
@@ -353,6 +373,7 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
 
   async function handleRequestRefund() {
     setBusy(true);
+    setActionStage("Validating return status & submitting eligible refund request...");
     setError(null);
     const key = buildClientIdempotencyKey("refund");
     const res = await requestRefundAction({
@@ -361,6 +382,7 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
       idempotencyKey: key,
     });
     setBusy(false);
+    setActionStage(null);
     if (res.error) {
       setError(res.error);
       return;
@@ -371,6 +393,12 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
 
   return (
     <div className="space-y-6">
+      {actionStage ? (
+        <div className="flex items-center gap-2 rounded-md border border-accent/25 bg-accent-soft/40 px-4 py-2.5 text-xs font-medium text-foreground">
+          <RefreshCw className="h-3.5 w-3.5 animate-spin text-accent shrink-0" />
+          <span>{actionStage}</span>
+        </div>
+      ) : null}
       {error ? <FormBanner tone="error" message={error} /> : null}
       {success ? <FormBanner tone="success" message={success} /> : null}
 
@@ -576,7 +604,11 @@ export function ReturnWorkspaceClient({ workspace }: WorkspaceProps) {
                         }
                       >
                         {latestAssessment.source === "ai"
-                          ? "AI Vision Inspection"
+                          ? `AI Vision Inspection${
+                              latestEvidenceTelemetry
+                                ? ` · ${latestEvidenceTelemetry.provider}/${latestEvidenceTelemetry.modelId}`
+                                : ""
+                            }`
                           : "Deterministic Intake"}
                       </Badge>
                       <Badge tone="neutral">

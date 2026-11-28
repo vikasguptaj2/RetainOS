@@ -8,6 +8,27 @@ import { sanitizeExternalErrorMessage } from "@/lib/security/error-sanitizer";
 
 export type EmbeddingTaskType = "RETRIEVAL_DOCUMENT" | "RETRIEVAL_QUERY";
 
+const QUERY_EMBED_CACHE_TTL_MS = 3 * 60 * 1000;
+const MAX_QUERY_EMBED_CACHE_SIZE = 64;
+const queryEmbedCache = new Map<
+  string,
+  {
+    expiresAtMs: number;
+    vector: number[];
+    provider: string;
+    modelId: string;
+    spaceId: string;
+    dimensions: number;
+  }
+>();
+
+/**
+ * Clears in-process query embedding cache (for isolated tests).
+ */
+export function resetEmbeddingCachesForTests(): void {
+  queryEmbedCache.clear();
+}
+
 export interface EmbeddingOverrideModel {
   provider: string;
   modelId: string;
@@ -298,6 +319,25 @@ export async function embedSearchQuery(params: {
         : [candidate.model];
 
     for (const modelId of modelCandidates) {
+      const spaceId = formatEmbeddingSpaceId(candidate.provider, modelId);
+      const cacheKey = `${spaceId}::${candidate.dimensions}::${cleanText}`;
+      const cached = queryEmbedCache.get(cacheKey);
+      if (cached && cached.expiresAtMs > Date.now()) {
+        return {
+          ok: true,
+          vector: cached.vector,
+          provider: cached.provider,
+          modelId: cached.modelId,
+          spaceId: cached.spaceId,
+          dimensions: cached.dimensions,
+          fallbackReasons,
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+      if (cached) {
+        queryEmbedCache.delete(cacheKey);
+      }
+
       if (params.abortSignal?.aborted) {
         fallbackReasons.push("Embedding request cancelled by caller signal.");
         break;
@@ -345,12 +385,25 @@ export async function embedSearchQuery(params: {
           continue;
         }
 
+        if (queryEmbedCache.size >= MAX_QUERY_EMBED_CACHE_SIZE) {
+          const oldestKey = queryEmbedCache.keys().next().value;
+          if (oldestKey) queryEmbedCache.delete(oldestKey);
+        }
+        queryEmbedCache.set(cacheKey, {
+          expiresAtMs: Date.now() + QUERY_EMBED_CACHE_TTL_MS,
+          vector: res.embedding,
+          provider: candidate.provider,
+          modelId,
+          spaceId,
+          dimensions: candidate.dimensions,
+        });
+
         return {
           ok: true,
           vector: res.embedding,
           provider: candidate.provider,
           modelId,
-          spaceId: formatEmbeddingSpaceId(candidate.provider, modelId),
+          spaceId,
           dimensions: candidate.dimensions,
           fallbackReasons,
           latencyMs: Date.now() - startedAt,

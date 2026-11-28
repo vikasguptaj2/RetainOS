@@ -12,7 +12,8 @@
     "test:e2e": "playwright test",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "db:seed": "tsx --conditions=react-server db/seed/run.ts"
+    "db:seed": "tsx --conditions=react-server db/seed/run.ts",
+    "db:index-kb": "tsx --conditions=react-server scripts/sync-knowledge-embeddings.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.128",

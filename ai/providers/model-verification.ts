@@ -41,32 +41,67 @@ export interface RuntimeInferenceStatus {
 }
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
+const CATALOG_FAILURE_TTL_MS = 20 * 1000;
 const catalogCache = new Map<
   AIProviderId,
   { expiresAtMs: number; result: ProviderCatalogCheck }
 >();
 
-const MODEL_FAILURE_COOLDOWN_MS = 120_000;
-const MODEL_NOT_FOUND_COOLDOWN_MS = 10 * 60 * 1000;
+const MODEL_FAILURE_COOLDOWN_MS = 90_000;
+const MODEL_NOT_FOUND_COOLDOWN_MS = 60 * 60 * 1000;
+const DAILY_QUOTA_COOLDOWN_MS = 60 * 60 * 1000;
+
+export type ModelCooldownKind = "daily_quota" | "rate_limit" | "model_not_found";
+
+interface ModelCooldownEntry {
+  expiresAtMs: number;
+  kind: ModelCooldownKind;
+  reason: string;
+}
 
 const runtimeInferenceCache = new Map<AIProviderId, RuntimeInferenceStatus>();
-const modelCooldownCache = new Map<string, number>();
+const modelCooldownCache = new Map<string, ModelCooldownEntry>();
 
 function makeModelCooldownKey(provider: AIProviderId, modelId: string): string {
   return `${provider}::${modelId}`;
+}
+
+export function classifyCooldownFromError(
+  errorMessage?: string | null
+): { kind: ModelCooldownKind; durationMs: number } {
+  const lower = (errorMessage ?? "").toLowerCase();
+  if (/(404|not found|no longer available|does not exist)/i.test(lower)) {
+    return { kind: "model_not_found", durationMs: MODEL_NOT_FOUND_COOLDOWN_MS };
+  }
+  if (
+    /per day|daily|requests per day|free_tier_requests|limit:\s*(?:0|20)\b|retry in \d+h/i.test(
+      lower
+    )
+  ) {
+    return { kind: "daily_quota", durationMs: DAILY_QUOTA_COOLDOWN_MS };
+  }
+  return { kind: "rate_limit", durationMs: MODEL_FAILURE_COOLDOWN_MS };
+}
+
+export function getModelCooldownEntry(
+  provider: AIProviderId,
+  modelId: string
+): ModelCooldownEntry | null {
+  const key = makeModelCooldownKey(provider, modelId);
+  const entry = modelCooldownCache.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAtMs) {
+    modelCooldownCache.delete(key);
+    return null;
+  }
+  return entry;
 }
 
 export function isModelInFailureCooldown(
   provider: AIProviderId,
   modelId: string
 ): boolean {
-  const expiresAt = modelCooldownCache.get(makeModelCooldownKey(provider, modelId));
-  if (!expiresAt) return false;
-  if (Date.now() >= expiresAt) {
-    modelCooldownCache.delete(makeModelCooldownKey(provider, modelId));
-    return false;
-  }
-  return true;
+  return getModelCooldownEntry(provider, modelId) !== null;
 }
 
 export function recordRuntimeInferenceResult(status: RuntimeInferenceStatus): void {
@@ -75,16 +110,48 @@ export function recordRuntimeInferenceResult(status: RuntimeInferenceStatus): vo
   if (status.ok) {
     modelCooldownCache.delete(key);
   } else {
-    const isPermanent404 = Boolean(
-      status.error &&
-        /(404|not found|no longer available|does not exist)/i.test(status.error)
-    );
-    modelCooldownCache.set(
-      key,
-      Date.now() +
-        (isPermanent404 ? MODEL_NOT_FOUND_COOLDOWN_MS : MODEL_FAILURE_COOLDOWN_MS)
-    );
+    const classified = classifyCooldownFromError(status.error);
+    modelCooldownCache.set(key, {
+      expiresAtMs: Date.now() + classified.durationMs,
+      kind: classified.kind,
+      reason: sanitizeExternalErrorMessage(
+        status.error ?? "Inference failure",
+        "Inference failure"
+      ),
+    });
   }
+}
+
+export function getModelCooldownSnapshots(): Array<{
+  provider: AIProviderId;
+  modelId: string;
+  kind: ModelCooldownKind;
+  expiresAtIso: string;
+  reason: string;
+}> {
+  const now = Date.now();
+  const list: Array<{
+    provider: AIProviderId;
+    modelId: string;
+    kind: ModelCooldownKind;
+    expiresAtIso: string;
+    reason: string;
+  }> = [];
+  for (const [key, entry] of modelCooldownCache.entries()) {
+    if (now >= entry.expiresAtMs) {
+      modelCooldownCache.delete(key);
+      continue;
+    }
+    const [provider, modelId] = key.split("::") as [AIProviderId, string];
+    list.push({
+      provider,
+      modelId,
+      kind: entry.kind,
+      expiresAtIso: new Date(entry.expiresAtMs).toISOString(),
+      reason: entry.reason,
+    });
+  }
+  return list;
 }
 
 export function getRecordedInferenceStatuses(): RuntimeInferenceStatus[] {
@@ -100,7 +167,7 @@ export function resetModelVerificationCachesForTests(): void {
 async function fetchWithTimeout(
   url: string,
   headers: Record<string, string>,
-  timeoutMs = 5000
+  timeoutMs = 12_000
 ): Promise<{
   ok: boolean;
   status: number;
@@ -136,7 +203,11 @@ async function fetchWithTimeout(
  */
 export async function verifyProviderModelCatalog(
   provider: AIProviderId,
-  options?: { forceRefresh?: boolean; configuredModelOverride?: string | null }
+  options?: {
+    forceRefresh?: boolean;
+    configuredModelOverride?: string | null;
+    timeoutMs?: number;
+  }
 ): Promise<ProviderCatalogCheck> {
   const now = Date.now();
   const cached = catalogCache.get(provider);
@@ -169,11 +240,13 @@ export async function verifyProviderModelCatalog(
   const modelsById = new Map<string, CatalogModelSummary>();
   let ok = false;
   let error: string | undefined;
+  const fetchTimeoutMs = options?.timeoutMs ?? 12_000;
 
   if (provider === "google") {
     const res = await fetchWithTimeout(
       "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
-      { "x-goog-api-key": apiKey }
+      { "x-goog-api-key": apiKey },
+      fetchTimeoutMs
     );
     if (
       res.ok &&
@@ -321,6 +394,11 @@ export async function verifyProviderModelCatalog(
 
   if (ok) {
     catalogCache.set(provider, { expiresAtMs: now + CATALOG_TTL_MS, result });
+  } else {
+    catalogCache.set(provider, {
+      expiresAtMs: now + CATALOG_FAILURE_TTL_MS,
+      result,
+    });
   }
   return result;
 }
@@ -404,12 +482,12 @@ function extractErrorMessage(json: unknown, text: string, status: number): strin
 }
 
 const GOOGLE_GENERATION_PRIORITY = [
-  "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
+  "gemini-3.5-flash",
+  "gemini-3.8-flash",
   "gemini-3.7-flash",
   "gemini-3.6-flash",
-  "gemini-3.5-flash",
   "gemini-3-flash-preview",
   "gemini-3.1-pro-preview",
   "gemini-2.5-flash",
@@ -488,17 +566,22 @@ function collectCatalogVerifiedModels(
     tryAdd(candidateId);
   }
 
-  // Deprioritize models that recently returned HTTP 404 / 503 / timeout while keeping them as tail fallbacks
+  // Separate healthy models from transient RPM cooldowns, and avoid retrying daily-quota / 404 models while healthy alternatives exist
   const healthy: string[] = [];
-  const cooledDown: string[] = [];
+  const transientCooldown: string[] = [];
+  const exhaustedOrMissing: string[] = [];
   for (const id of verifiedIds) {
-    if (isModelInFailureCooldown(catalog.provider, id)) {
-      cooledDown.push(id);
-    } else {
+    const cooldown = getModelCooldownEntry(catalog.provider, id);
+    if (!cooldown) {
       healthy.push(id);
+    } else if (cooldown.kind === "daily_quota" || cooldown.kind === "model_not_found") {
+      exhaustedOrMissing.push(id);
+    } else {
+      transientCooldown.push(id);
     }
   }
-  return [...healthy, ...cooledDown];
+  const activePool = [...healthy, ...transientCooldown];
+  return activePool.length > 0 ? activePool : exhaustedOrMissing;
 }
 
 /**

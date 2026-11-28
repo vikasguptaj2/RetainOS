@@ -45,6 +45,11 @@ export function EvidenceReassessButton({
         <Sparkles className="h-3.5 w-3.5 text-accent" />
         {isPending ? "Inspecting..." : "Run Vision AI Inspection"}
       </Button>
+      {isPending ? (
+        <span className="text-[11px] text-muted-foreground">
+          Inspecting uploaded evidence photos via Gemini Vision...
+        </span>
+      ) : null}
       {statusNote ? (
         <span className="font-mono text-[10px] text-muted-foreground">
           {statusNote}

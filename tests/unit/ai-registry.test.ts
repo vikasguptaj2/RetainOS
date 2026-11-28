@@ -41,7 +41,21 @@ describe("AI Capability Routing & Fallback Registry", () => {
 
     expect(visionRoute.mode).toBe("provider_ready");
     expect(visionRoute.selectedProvider).toBe("openrouter");
+    expect(visionRoute.crossProviderFallbackEnabled).toBe(true);
     expect(visionRoute.fallbackChain.map((f) => f.provider)).toEqual(["openai"]);
+
+    const singleProviderRoute = selectAICapabilityRoute({
+      capability: "structured_output",
+      primaryProvider: "google",
+      fallbackProviders: [],
+      configured: [
+        { provider: "google", model: "gemini-3.5-flash-lite", hasKey: true },
+        { provider: "openrouter", model: "openai/gpt-4.1-mini", hasKey: true },
+      ],
+    });
+    expect(singleProviderRoute.selectedProvider).toBe("google");
+    expect(singleProviderRoute.crossProviderFallbackEnabled).toBe(false);
+    expect(singleProviderRoute.fallbackChain).toHaveLength(0);
 
     const embeddingRoute = selectAICapabilityRoute({
       capability: "embeddings",
